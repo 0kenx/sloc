@@ -137,7 +137,7 @@ total counted lines. Both default to 5 rows when `N` is omitted.
 ### Default extensions
 
 `c cpp h hpp cmake mk bzl py ipynb js jsx ts svelte css htm html htmx xhtml go
-java hs fut sol move mo rs zig sh nix tf lua yml json proto gql sql agda asm s
+java hs fut sol move mo rs zig sh nix tf tla lua yml json proto gql sql agda asm s
 brs cc cxx hh hxx cs clj cljs cljc coffee litcoffee iced cr scss sass less styl
 dart ex exs erl hrl fs fsi fsx f for f90 f95 f03 f08 groovy gradle hbs
 handlebars hx hy jade jl kt kts tex ly ls mjs mochi monkey mustache nim nims m

@@ -67,6 +67,7 @@ pub const Plugin = struct {
     exact_test_basenames: []const []const u8 = &empty_strings,
     inline_test_mode: InlineTestMode = .none,
     complexity: Complexity = .{},
+    symbol_only_is_code: bool = false,
 };
 
 const generic_line_comment_prefixes = [_][]const u8{ "//", "--", "#", "'" };
@@ -116,6 +117,9 @@ const svelte_block_comments = [_]BlockComment{
     .{ .start = "<!--", .end = "-->" },
     .{ .start = "/*", .end = "*/" },
 };
+const tla_block_comments = [_]BlockComment{
+    .{ .start = "(*", .end = "*)" },
+};
 
 const slash_prefixes = [_][]const u8{"//"};
 const slash_hash_prefixes = [_][]const u8{ "//", "#" };
@@ -127,6 +131,7 @@ const percent_prefixes = [_][]const u8{"%"};
 const bang_prefixes = [_][]const u8{"!"};
 const slash_dash_prefixes = [_][]const u8{ "//-", "//" };
 const handlebars_prefixes = [_][]const u8{"{{!"};
+const tla_prefixes = [_][]const u8{"\\*"};
 
 const c_family_complexity = Complexity{
     .branch_keywords = &.{ "if", "for", "while", "case", "catch", "switch" },
@@ -325,6 +330,14 @@ const handlebars_plugin = Plugin{
     .block_comments = &handlebars_block_comments,
 };
 
+const tla_plugin = Plugin{
+    .name = "tla+",
+    .line_comment_prefixes = &tla_prefixes,
+    .block_comments = &tla_block_comments,
+    .complexity = disabled_complexity,
+    .symbol_only_is_code = true,
+};
+
 const ruby_plugin = Plugin{
     .name = "ruby",
     .line_comment_prefixes = &hash_prefixes,
@@ -421,6 +434,7 @@ pub fn resolve(ext: []const u8) ?*const Plugin {
     if (hasExt(&[_][]const u8{"zig"}, ext)) return &zig_plugin;
     if (hasExt(&[_][]const u8{"sql"}, ext)) return &sql_plugin;
     if (hasExt(&[_][]const u8{"lua"}, ext)) return &lua_plugin;
+    if (hasExt(&[_][]const u8{"tla"}, ext)) return &tla_plugin;
     if (hasExt(&[_][]const u8{"nix"}, ext)) return &nix_plugin;
     if (hasExt(&[_][]const u8{ "yml", "yaml" }, ext)) return &yaml_plugin;
     if (hasExt(&[_][]const u8{"tf"}, ext)) return &terraform_plugin;
@@ -536,7 +550,11 @@ pub fn countFile(
     var complexity_state = ComplexityScanState{};
 
     var it = std.mem.splitScalar(u8, content, '\n');
+    var offset: usize = 0;
     while (it.next()) |raw_line| {
+        if (isTerminalEmptySplit(content, raw_line, offset)) break;
+        defer offset += raw_line.len + 1;
+
         var line = raw_line;
         if (line.len > 0 and line[line.len - 1] == '\r') {
             line = line[0 .. line.len - 1];
@@ -584,7 +602,11 @@ pub fn classifyFileLines(
     var state = CountState{};
 
     var it = std.mem.splitScalar(u8, content, '\n');
+    var offset: usize = 0;
     while (it.next()) |raw_line| {
+        if (isTerminalEmptySplit(content, raw_line, offset)) break;
+        defer offset += raw_line.len + 1;
+
         var line = raw_line;
         if (line.len > 0 and line[line.len - 1] == '\r') {
             line = line[0 .. line.len - 1];
@@ -829,10 +851,15 @@ fn analyzeLine(
         return .{ .blank = true };
     }
 
-    return if (has_code)
+    return if (has_code or symbolOnlyIsCode(plugin))
         .{ .countable = 1 }
     else
         .{ .symbol = 1 };
+}
+
+fn isTerminalEmptySplit(content: []const u8, raw_line: []const u8, offset: usize) bool {
+    if (raw_line.len != 0 or offset != content.len) return false;
+    return content.len == 0 or content[content.len - 1] == '\n';
 }
 
 fn needsBlockScan(
@@ -852,10 +879,15 @@ fn classifySimpleLine(line: []const u8, plugin: ?*const Plugin) LineAnalysis {
     const trimmed = std.mem.trim(u8, line, " \t\r");
     if (trimmed.len == 0) return .{ .blank = true };
     if (matchLineCommentPrefix(trimmed, plugin) != null) return .{ .comment = true };
-    return if (isSymbolOnlyTrimmed(trimmed))
+    return if (isSymbolOnlyTrimmed(trimmed) and !symbolOnlyIsCode(plugin))
         .{ .symbol = 1 }
     else
         .{ .countable = 1 };
+}
+
+fn symbolOnlyIsCode(plugin: ?*const Plugin) bool {
+    const lang = plugin orelse return false;
+    return lang.symbol_only_is_code;
 }
 
 fn isSymbolOnlyTrimmed(trimmed: []const u8) bool {
@@ -1080,8 +1112,10 @@ test "resolve - audited defaults attach plugins" {
     try std.testing.expect(resolve("rs") != null);
     try std.testing.expect(resolve("clj") != null);
     try std.testing.expect(resolve("html") != null);
+    try std.testing.expect(resolve("tla") != null);
     try std.testing.expect(std.mem.eql(u8, resolve("rb").?.name, "ruby"));
     try std.testing.expect(std.mem.eql(u8, resolve("brs").?.name, "basic"));
+    try std.testing.expect(std.mem.eql(u8, resolve("tla").?.name, "tla+"));
 }
 
 test "isTestPath - jvm suffix plugin" {
@@ -1126,6 +1160,36 @@ test "countFile - html comments" {
     const result = countFile(src, false, resolve("html"), .{});
     try std.testing.expectEqual(@as(u64, 1), result.comment_count);
     try std.testing.expectEqual(@as(u64, 1), result.code_count);
+}
+
+test "countFile - tla comments" {
+    const src =
+        \\---- MODULE Spec ----
+        \\EXTENDS Naturals
+        \\\* line comment
+        \\(* block
+        \\   comment *)
+        \\Init == x = 0
+        \\Next == x' = x + 1
+        \\====
+    ;
+    const result = countFile(src, false, resolve("tla"), .{});
+    try std.testing.expectEqual(@as(u64, 3), result.comment_count);
+    try std.testing.expectEqual(@as(u64, 5), result.code_count);
+}
+
+test "countFile - blanks ignore terminal split" {
+    const empty = countFile("", false, resolve("zig"), .{ .show_blanks = true });
+    try std.testing.expectEqual(@as(u64, 0), empty.blank_count);
+    try std.testing.expectEqual(@as(u64, 0), empty.code_count);
+
+    const single = countFile("fn main() void {}\n", false, resolve("zig"), .{ .show_blanks = true });
+    try std.testing.expectEqual(@as(u64, 0), single.blank_count);
+    try std.testing.expectEqual(@as(u64, 1), single.code_count);
+
+    const with_blank = countFile("fn main() void {}\n\n", false, resolve("zig"), .{ .show_blanks = true });
+    try std.testing.expectEqual(@as(u64, 1), with_blank.blank_count);
+    try std.testing.expectEqual(@as(u64, 1), with_blank.code_count);
 }
 
 test "countFile - clojure reader macro is code" {
