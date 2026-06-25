@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added default TLA+ (`.tla`) support with `\*` line comments and `(* ... *)`
+  block comments.
+
 ## 1.1.0 - 2026-06-14
 
 - Added complexity reporting with `--complexity`, `--top-complexity`, and `--top-lines`.
