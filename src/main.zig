@@ -381,27 +381,33 @@ const SourceFile = struct {
     counts: ?lang_plugins.LineCount = null,
 };
 
-fn collectFilesGit(
+const git_list_limit = 128 * 1024 * 1024;
+// `-z` everywhere: in line-based output git wraps paths with non-ASCII or
+// special bytes in quotes and escapes them, which would hide their extension.
+const git_tracked_argv = [_][]const u8{ "git", "ls-files", "-z" };
+const git_untracked_argv = [_][]const u8{ "git", "ls-files", "-z", "--others", "--exclude-standard" };
+
+/// Runs a `git ls-files` variant. Safe to call from any thread: the listing
+/// is allocated straight from the OS and lives until the process exits.
+fn listGitFiles(io: std.Io, argv: []const []const u8) ?[]u8 {
+    return runGit(std.heap.page_allocator, io, argv, git_list_limit) catch null;
+}
+
+/// Appends the files of a NUL-separated git listing that have a counted
+/// extension and were not listed before.
+fn appendGitFiles(
     allocator: std.mem.Allocator,
-    io: std.Io,
     out: *std.ArrayList(SourceFile),
     matcher: *const ExtMatcher,
     seen: *std.StringHashMap(void),
+    listing: []const u8,
 ) !void {
-    const max = 128 * 1024 * 1024;
-    const tracked_opt = try runGit(allocator, io, &.{ "git", "ls-files" }, max);
-    const untracked_opt = try runGit(allocator, io, &.{ "git", "ls-files", "--others", "--exclude-standard" }, max);
-
-    const sources = [_]?[]u8{ tracked_opt, untracked_opt };
-    for (sources) |src_opt| {
-        const src = src_opt orelse continue;
-        var it = std.mem.splitScalar(u8, src, '\n');
-        while (it.next()) |line| {
-            if (line.len == 0) continue;
-            const ext = matcher.match(line) orelse continue;
-            if ((try seen.getOrPut(line)).found_existing) continue;
-            try out.append(allocator, .{ .path = line, .ext = ext });
-        }
+    var it = std.mem.splitScalar(u8, listing, 0);
+    while (it.next()) |path| {
+        if (path.len == 0) continue;
+        const ext = matcher.match(path) orelse continue;
+        if ((try seen.getOrPut(path)).found_existing) continue;
+        try out.append(allocator, .{ .path = path, .ext = ext });
     }
 }
 
@@ -1800,12 +1806,12 @@ fn runBlameWorker(ctx: *BlameContext, work: *BlameWorkerState) void {
     }
 }
 
-const max_jobs = 8;
+const max_blame_jobs = 16;
 
-fn jobCount(file_count: usize) usize {
-    if (file_count <= 1) return 1;
+fn jobCount(work_items: usize, max_jobs: usize) usize {
+    if (work_items <= 1) return 1;
     const cpus = std.Thread.getCpuCount() catch 1;
-    return @max(1, @min(file_count, @min(cpus, max_jobs)));
+    return @max(1, @min(work_items, @min(cpus, max_jobs)));
 }
 
 fn lessAuthorByExtTotalDesc(_: void, a: AuthorRow, b: AuthorRow) bool {
@@ -1818,14 +1824,14 @@ fn collectTrackedFileSet(
     allocator: std.mem.Allocator,
     io: std.Io,
 ) !?std.StringHashMap(void) {
-    const tracked_opt = try runGit(allocator, io, &.{ "git", "ls-files" }, 128 * 1024 * 1024);
+    const tracked_opt = try runGit(allocator, io, &git_tracked_argv, git_list_limit);
     const tracked = tracked_opt orelse return null;
 
     var set = std.StringHashMap(void).init(allocator);
-    var it = std.mem.splitScalar(u8, tracked, '\n');
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        try set.put(line, {});
+    var it = std.mem.splitScalar(u8, tracked, 0);
+    while (it.next()) |path| {
+        if (path.len == 0) continue;
+        try set.put(path, {});
     }
     return set;
 }
@@ -1863,8 +1869,8 @@ fn collectLineAuthorRows(
         runBlameFile(&ctx, &states.items[0]);
     } else {
         var work = BlameWorkerState{ .states = states.items };
-        const job_count = jobCount(states.items.len);
-        var thread_buf: [max_jobs]std.Thread = undefined;
+        const job_count = jobCount(states.items.len, max_blame_jobs);
+        var thread_buf: [max_blame_jobs]std.Thread = undefined;
         const threads = thread_buf[0..job_count];
         for (threads) |*thread| {
             thread.* = try std.Thread.spawn(.{}, runBlameWorker, .{ &ctx, &work });
@@ -1894,17 +1900,19 @@ fn addChurnRow(
     try rows.append(allocator, .{ .ext = ext, .added = added, .deleted = deleted });
 }
 
-fn parseChurnNumstatLine(
+/// Adds one `git log --numstat -z` record: `added TAB deleted TAB path`.
+fn parseChurnNumstatRecord(
     allocator: std.mem.Allocator,
     rows: *std.ArrayList(ChurnRow),
     index: *std.StringHashMap(usize),
     matcher: *const ExtMatcher,
-    line: []const u8,
+    record: []const u8,
 ) !void {
-    var fields = std.mem.splitScalar(u8, line, '\t');
+    var fields = std.mem.splitScalar(u8, std.mem.trimStart(u8, record, "\n"), '\t');
     const added_s = fields.next() orelse return;
     const deleted_s = fields.next() orelse return;
-    const path = fields.next() orelse return;
+    // The path is everything that is left; it may itself contain tabs.
+    const path = fields.rest();
     if (added_s.len == 0 or deleted_s.len == 0) return;
     if (std.mem.eql(u8, added_s, "-") or std.mem.eql(u8, deleted_s, "-")) return;
     const ext = matcher.match(path) orelse return;
@@ -1913,83 +1921,201 @@ fn parseChurnNumstatLine(
     try addChurnRow(rows, index, allocator, ext, added, deleted);
 }
 
+const max_churn_jobs = 16;
+
+/// Commits handed to one `git log` as a run. Neighbouring commits share most
+/// of their trees, which keeps git's object cache useful; dealing the runs out
+/// in turn evens the load between the processes.
+const churn_block_commits = 64;
+
+const churn_log_argv = [_][]const u8{
+    "git", "log", "-z", "--no-merges", "--numstat", "--no-renames", "--format=", "--no-walk", "--stdin",
+};
+
+/// One `git log` process and the churn it reported.
+const ChurnShard = struct {
+    io: std.Io,
+    matcher: *const ExtMatcher,
+    /// Newline-terminated commit ids for git's stdin.
+    commits: []const u8,
+    arena: std.heap.ArenaAllocator,
+    rows: std.ArrayList(ChurnRow) = .empty,
+    ok: bool = false,
+
+    fn run(shard: *ChurnShard) void {
+        shard.ok = shard.collect() catch false;
+    }
+
+    fn collect(shard: *ChurnShard) !bool {
+        // Without revisions `git log` would fall back to HEAD.
+        if (shard.commits.len == 0) return true;
+
+        const io = shard.io;
+        var child = std.process.spawn(io, .{
+            .argv = &churn_log_argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch return false;
+        defer child.kill(io);
+
+        // git reads every revision before it prints anything, so the whole
+        // list can be written before the first read.
+        const stdin = child.stdin orelse return false;
+        const written = stdin.writeStreamingAll(io, shard.commits);
+        stdin.close(io);
+        child.stdin = null;
+        written catch return false;
+
+        const stdout = child.stdout orelse return false;
+        var reader_buf: [64 * 1024]u8 = undefined;
+        var reader = stdout.readerStreaming(io, &reader_buf);
+
+        const allocator = shard.arena.allocator();
+        var index = std.StringHashMap(usize).init(allocator);
+        while (true) {
+            const record = (reader.interface.takeDelimiter(0) catch return false) orelse break;
+            try parseChurnNumstatRecord(allocator, &shard.rows, &index, shard.matcher, record);
+        }
+
+        const term = child.wait(io) catch return false;
+        return switch (term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+    }
+};
+
+/// Sums added and deleted lines per file type over every non-merge commit.
+///
+/// The diffs are what takes the time, and git computes them on one thread, so
+/// the commit list is split between several `git log` processes. Churn is a
+/// sum over commits, which makes the split invisible in the result.
 fn collectChurnRows(
     allocator: std.mem.Allocator,
     io: std.Io,
     matcher: *const ExtMatcher,
 ) !?[]ChurnRow {
-    const argv = &.{ "git", "log", "--all", "--no-merges", "--numstat", "--no-renames", "--format=" };
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    }) catch return null;
+    const listing = (try runGit(allocator, io, &.{ "git", "rev-list", "--all", "--no-merges" }, git_list_limit)) orelse return null;
 
-    const stdout = child.stdout orelse {
-        child.kill(io);
-        return null;
-    };
-    var reader_buf: [64 * 1024]u8 = undefined;
-    var reader = stdout.readerStreaming(io, &reader_buf);
+    var commits: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, listing, '\n');
+    while (lines.next()) |id| {
+        if (id.len > 0) try commits.append(allocator, id);
+    }
+    const commit_count = commits.items.len;
+    if (commit_count == 0) return &.{};
+
+    const block_count = (commit_count + churn_block_commits - 1) / churn_block_commits;
+    const shards = try allocator.alloc(ChurnShard, jobCount(block_count, max_churn_jobs));
+    for (shards, 0..) |*shard, shard_index| {
+        var input: std.ArrayList(u8) = .empty;
+        var block = shard_index;
+        while (block < block_count) : (block += shards.len) {
+            const first = block * churn_block_commits;
+            for (commits.items[first..@min(commit_count, first + churn_block_commits)]) |id| {
+                try input.appendSlice(allocator, id);
+                try input.append(allocator, '\n');
+            }
+        }
+        shard.* = .{
+            .io = io,
+            .matcher = matcher,
+            .commits = input.items,
+            .arena = .init(std.heap.page_allocator),
+        };
+    }
+    defer for (shards) |*shard| shard.arena.deinit();
+
+    var threads: [max_churn_jobs]std.Thread = undefined;
+    var started: usize = 0;
+    for (shards[1..]) |*shard| {
+        threads[started] = std.Thread.spawn(.{}, ChurnShard.run, .{shard}) catch break;
+        started += 1;
+    }
+    shards[0].run();
+    // Shards that could not get a thread of their own.
+    for (shards[1 + started ..]) |*shard| shard.run();
+    for (threads[0..started]) |thread| thread.join();
 
     var rows: std.ArrayList(ChurnRow) = .empty;
     var index = std.StringHashMap(usize).init(allocator);
-
-    while (true) {
-        const line_opt = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
-            error.ReadFailed => {
-                const read_err = reader.err.?;
-                child.kill(io);
-                return read_err;
-            },
-            error.StreamTooLong => {
-                child.kill(io);
-                return null;
-            },
-        };
-        const line = line_opt orelse break;
-        try parseChurnNumstatLine(allocator, &rows, &index, matcher, line);
+    for (shards) |*shard| {
+        if (!shard.ok) return null;
+        for (shard.rows.items) |row| try addChurnRow(&rows, &index, allocator, row.ext, row.added, row.deleted);
     }
-
-    const term = child.wait(io) catch return null;
-    switch (term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-
     const slice = try rows.toOwnedSlice(allocator);
     return slice;
 }
 
 // ---------- main ----------
 
+/// Files this large or larger are skipped.
+const max_file_bytes = 128 * 1024 * 1024;
+
+/// A read buffer that one worker reuses for every file and that only grows,
+/// so reading a file needs neither an allocation nor a size query.
+const FileBuffer = struct {
+    bytes: []u8 = &.{},
+
+    /// Large enough that source files practically never force a regrow, which
+    /// would remap memory under every other worker. Untouched pages of the
+    /// reservation cost nothing.
+    const initial_len = 8 * 1024 * 1024;
+    const allocator = std.heap.page_allocator;
+
+    fn deinit(self: *FileBuffer) void {
+        if (self.bytes.len > 0) allocator.free(self.bytes);
+    }
+
+    /// Returns the contents of `path`, valid until the next call, or null if
+    /// the file cannot be read or is too large.
+    fn read(self: *FileBuffer, io: std.Io, path: []const u8) ?[]const u8 {
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+        defer file.close(io);
+
+        var len: usize = 0;
+        while (true) {
+            if (len == self.bytes.len) {
+                if (len >= max_file_bytes) return null;
+                const grown = @min(max_file_bytes, @max(initial_len, len * 2));
+                self.bytes = allocator.realloc(self.bytes, grown) catch return null;
+            }
+            const n = file.readPositional(io, &.{self.bytes[len..]}, len) catch return null;
+            if (n == 0) return self.bytes[0..len];
+            len += n;
+        }
+    }
+};
+
 const CountWork = struct {
     sources: []SourceFile,
     io: std.Io,
     options: CountOptions,
-    next: std.atomic.Value(usize) = .init(0),
+    /// On its own cache line: every worker writes it once per file.
+    next: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
 
     fn run(work: *CountWork) void {
-        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer scratch.deinit();
+        var buffer = FileBuffer{};
+        defer buffer.deinit();
         while (true) {
             const i = work.next.fetchAdd(1, .monotonic);
             if (i >= work.sources.len) return;
             const source = &work.sources[i];
-            defer _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
-            const content = std.Io.Dir.cwd().readFileAlloc(work.io, source.path, scratch.allocator(), .limited(128 * 1024 * 1024)) catch continue;
+            const content = buffer.read(work.io, source.path) orelse continue;
             const plugin = lang_plugins.resolve(source.ext);
             source.counts = lang_plugins.countFile(content, lang_plugins.isTestPath(source.path, plugin), plugin, work.options);
         }
     }
 };
 
+const max_count_jobs = 16;
+
 fn countSources(io: std.Io, sources: []SourceFile, options: CountOptions) void {
     var work = CountWork{ .sources = sources, .io = io, .options = options };
     // Amortize thread startup across at least eight files per worker.
-    const jobs = jobCount(sources.len / 8);
-    var workers: [max_jobs - 1]std.Thread = undefined;
+    const jobs = jobCount(sources.len / 8, max_count_jobs);
+    var workers: [max_count_jobs - 1]std.Thread = undefined;
     var started: usize = 0;
     for (workers[0 .. jobs - 1]) |*thread| {
         thread.* = std.Thread.spawn(.{}, CountWork.run, .{&work}) catch break;
@@ -2049,16 +2175,29 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const allowed = try buildAllowedExts(allocator, &opts);
-
-    const inside_git = isInsideGitRepo(allocator, io);
     const matcher = try ExtMatcher.init(allocator, allowed.items);
+
+    // Listing untracked files makes git walk the whole work tree, which takes
+    // far longer than reading the index. Start it first and count the tracked
+    // files while it runs.
+    var untracked_task: ?std.Io.Future(?[]u8) = io.concurrent(listGitFiles, .{ io, &git_untracked_argv }) catch null;
+    const tracked = listGitFiles(io, &git_tracked_argv);
+
     var sources: std.ArrayList(SourceFile) = .empty;
+    var seen = std.StringHashMap(void).init(allocator);
+    if (tracked) |listing| try appendGitFiles(allocator, &sources, &matcher, &seen, listing);
+    countSources(io, sources.items, count_opts);
+    const tracked_count = sources.items.len;
+
+    const untracked = if (untracked_task) |*task| task.await(io) else listGitFiles(io, &git_untracked_argv);
+    // A tracked listing only succeeds inside a work tree; ask git otherwise.
+    const inside_git = tracked != null or isInsideGitRepo(allocator, io);
     if (inside_git) {
-        var seen = std.StringHashMap(void).init(allocator);
-        try collectFilesGit(allocator, io, &sources, &matcher, &seen);
+        if (untracked) |listing| try appendGitFiles(allocator, &sources, &matcher, &seen, listing);
     } else {
         try collectFilesWalk(allocator, io, &sources, &matcher);
     }
+    countSources(io, sources.items[tracked_count..], count_opts);
 
     var files: std.ArrayList(FileCount) = .empty;
     var total_code: u64 = 0;
@@ -2068,7 +2207,6 @@ pub fn main(init: std.process.Init) !void {
     var total_decisions: u64 = 0;
     var total_functions: u64 = 0;
 
-    countSources(io, sources.items, count_opts);
     try files.ensureTotalCapacity(allocator, sources.items.len);
     for (sources.items) |source| {
         const c = source.counts orelse continue;
@@ -2333,4 +2471,42 @@ test "parseArgs - bare top complexity uses default and implies column" {
     const opts = try parseArgs(std.testing.allocator, &argv, &invalid_arg);
     try std.testing.expect(opts.show_complexity);
     try std.testing.expectEqual(@as(?usize, default_top_n), opts.top_complexity);
+}
+
+test "appendGitFiles - NUL-separated paths keep special bytes and are deduplicated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const matcher = try ExtMatcher.init(allocator, &.{ "rs", "py" });
+
+    var sources: std.ArrayList(SourceFile) = .empty;
+    var seen = std.StringHashMap(void).init(allocator);
+    try appendGitFiles(allocator, &sources, &matcher, &seen, "caf\xc3\xa9.rs\x00a \"b\"\tc.py\x00notes.txt\x00");
+    try appendGitFiles(allocator, &sources, &matcher, &seen, "caf\xc3\xa9.rs\x00new\nline.rs\x00");
+
+    try std.testing.expectEqual(@as(usize, 3), sources.items.len);
+    try std.testing.expectEqualStrings("caf\xc3\xa9.rs", sources.items[0].path);
+    try std.testing.expectEqualStrings("a \"b\"\tc.py", sources.items[1].path);
+    try std.testing.expectEqualStrings("py", sources.items[1].ext);
+    try std.testing.expectEqualStrings("new\nline.rs", sources.items[2].path);
+}
+
+test "parseChurnNumstatRecord - sums per extension and skips binary entries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const matcher = try ExtMatcher.init(allocator, &.{ "rs", "py" });
+
+    var rows: std.ArrayList(ChurnRow) = .empty;
+    var index = std.StringHashMap(usize).init(allocator);
+    for ([_][]const u8{ "2\t1\tcaf\xc3\xa9.rs", "3\t0\ttab\there.rs", "\n5\t4\ta b.py", "-\t-\tlogo.rs", "7\t7\tREADME", "" }) |record| {
+        try parseChurnNumstatRecord(allocator, &rows, &index, &matcher, record);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try std.testing.expectEqualStrings("rs", rows.items[0].ext);
+    try std.testing.expectEqual(@as(u64, 5), rows.items[0].added);
+    try std.testing.expectEqual(@as(u64, 1), rows.items[0].deleted);
+    try std.testing.expectEqual(@as(u64, 5), rows.items[1].added);
+    try std.testing.expectEqual(@as(u64, 4), rows.items[1].deleted);
 }

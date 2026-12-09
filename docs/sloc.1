@@ -80,8 +80,9 @@ symbol-only settings as the main count.
 .TP
 .BR -r ", " --churn
 Add whole-history \fBgit log --all --no-merges --numstat --no-renames
---format=\fR columns to the file-type summary. Churn is displayed as deleted
-lines divided by added lines. File types with historical churn but no current
+--format=\fR columns to the file-type summary. The commits are split between
+several \fBgit log\fR processes. Churn is displayed as deleted lines divided by
+added lines. File types with historical churn but no current
 matching files are still shown.
 .TP
 .BR -x ", " --complexity

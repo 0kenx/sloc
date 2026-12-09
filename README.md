@@ -118,8 +118,9 @@ file type. The report uses the same code, test, comment, blank, and symbol-only
 settings as the main count.
 
 `--churn` adds whole-history `git log --all --no-merges --numstat --no-renames
---format=` columns to the file-type summary. `CHURN` is `deleted / added *
-100`; binary numstat entries are skipped. File types with historical churn but
+--format=` columns to the file-type summary. The commits are split between
+several `git log` processes, so the totals are the same and arrive sooner.
+`CHURN` is `deleted / added * 100`; binary numstat entries are skipped. File types with historical churn but
 no current matching files are still shown.
 
 ### Complexity
