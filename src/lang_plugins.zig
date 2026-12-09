@@ -236,6 +236,13 @@ const nix_plugin = Plugin{
     .block_comments = &c_block_comments,
 };
 
+const markdown_plugin = Plugin{
+    .name = "markdown",
+    // Blank lines are classified first. The empty prefix matches every other line.
+    .line_comment_prefixes = &.{""},
+    .complexity = disabled_complexity,
+};
+
 const yaml_plugin = Plugin{
     .name = "yaml",
     .line_comment_prefixes = &hash_prefixes,
@@ -417,6 +424,7 @@ const semicolon_only_exts = [_][]const u8{
 };
 
 pub fn resolve(ext: []const u8) ?*const Plugin {
+    if (asciiEqlIgnoreCase(ext, "md")) return &markdown_plugin;
     if (hasExt(&[_][]const u8{"svelte"}, ext)) return &svelte_plugin;
     if (hasExt(&[_][]const u8{"rs"}, ext)) return &rust_plugin;
     if (hasExt(&[_][]const u8{"zig"}, ext)) return &zig_plugin;
@@ -1083,6 +1091,22 @@ test "resolve - audited defaults attach plugins" {
     try std.testing.expect(resolve("html") != null);
     try std.testing.expect(std.mem.eql(u8, resolve("rb").?.name, "ruby"));
     try std.testing.expect(std.mem.eql(u8, resolve("brs").?.name, "basic"));
+}
+
+test "Markdown counts nonblank lines as comments even inside test directories" {
+    const src = "# Heading\r\n \t\r\n```zig\nfn example() void {}\n```";
+    const plugin = resolve("MD");
+    const counts = countFile(src, true, plugin, .{ .show_blanks = true, .count_complexity = true });
+    try std.testing.expectEqual(LineCount{
+        .test_count = 0,
+        .comment_count = 4,
+        .blank_count = 1,
+        .code_count = 0,
+    }, counts);
+
+    const kinds = try classifyFileLines(std.testing.allocator, src, true, plugin, .{ .show_comments = false, .show_blanks = true });
+    defer std.testing.allocator.free(kinds);
+    try std.testing.expectEqualSlices(LineKind, &.{ .skipped, .blank, .skipped, .skipped, .skipped }, kinds);
 }
 
 test "isTestPath - jvm suffix plugin" {

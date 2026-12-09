@@ -18,18 +18,20 @@ the enabled buckets:
   test heuristics. Unknown `--add` extensions fall back to generic `//`, `--`,
   `#`, and `'` comment markers.
 - Blank lines are counted only with `-b` / `--blanks`.
-- Symbol-only lines are skipped by default; `-p` / `--count-symbols` counts
-  them as **code** or **test** depending on context.
+- Every nonblank line in a Markdown (`.md`) file counts as a comment, including
+  fenced code and symbol-only lines.
+- For source code, `-p` / `--count-symbols` includes symbol-only lines as
+  **code** or **test** depending on context.
 - For Rust and Zig files, inline test blocks are counted as **test**
   regardless of path.
 - `-n` / `--no-split-tests` merges test lines into the main `LINES` column.
 
 ### Skipped lines
 
-By default, a line is not counted when, after trimming, it is:
+By default, the counter skips these lines:
 
-- empty, or
-- made up entirely of symbols or punctuation, such as `{ } [ ] ( )`.
+- Blank or whitespace-only lines.
+- Source code lines made up entirely of symbols or punctuation, such as `{ } [ ] ( )`.
 
 ### Test detection
 
@@ -144,7 +146,7 @@ handlebars hx hy jade jl kt kts tex ly ls mjs mochi monkey mustache nim nims m
 mm ml mli pl pm php prql pug r rkt rpy rb scala nut svg swift tsx vb xml yaml
 vhd vhdl v vh sv svh lagda bs csx liticed stylus escript xrl yrl fsscript gvy
 gy gsh lhs cjs ily lyi mll mly t pod phtml php3 php4 php5 phps pyi pyw rktd
-rktl rpym rpymc sc bas cls frm shtml app.src`
+rktl rpym rpymc sc bas cls frm shtml app.src tla cfg md`
 
 Extension matching is case-insensitive and supports multi-dot suffixes such as
 `.app.src`.

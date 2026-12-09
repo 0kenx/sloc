@@ -22,7 +22,7 @@ const default_exts = [_][]const u8{
     "lhs",     "cjs",        "ily",   "lyi",  "mll",      "mly",    "t",        "pod",
     "phtml",   "php3",       "php4",  "php5", "phps",     "pyi",    "pyw",      "rktd",
     "rktl",    "rpym",       "rpymc", "sc",   "bas",      "cls",    "frm",      "shtml",
-    "app.src",
+    "app.src", "tla",        "cfg",   "md",
 };
 
 const FileCount = struct {
@@ -296,42 +296,35 @@ fn basenameMatchesExt(base: []const u8, ext: []const u8) bool {
     return asciiEqlIgnoreCase(base[dot + 1 ..], ext);
 }
 
-fn matchedAllowedExt(path: []const u8, allowed: []const []const u8) ?[]const u8 {
-    const base = std.fs.path.basename(path);
-    var best: ?[]const u8 = null;
-    for (allowed) |ext| {
-        if (!basenameMatchesExt(base, ext)) continue;
-        if (best == null or ext.len > best.?.len) best = ext;
-    }
-    return best;
-}
-
-const ChurnExtMatcher = struct {
+const ExtMatcher = struct {
     exact: std.StringHashMap([]const u8),
-    dotted: std.ArrayList([]const u8),
+    suffixes: std.ArrayList([]const u8),
 
-    fn init(allocator: std.mem.Allocator, allowed: []const []const u8) !ChurnExtMatcher {
-        var matcher = ChurnExtMatcher{
+    const max_indexed_len = 256;
+
+    fn init(allocator: std.mem.Allocator, allowed: []const []const u8) !ExtMatcher {
+        var matcher = ExtMatcher{
             .exact = std.StringHashMap([]const u8).init(allocator),
-            .dotted = .empty,
+            .suffixes = .empty,
         };
         for (allowed) |ext| {
-            if (std.mem.indexOfScalar(u8, ext, '.') != null) {
-                try matcher.dotted.append(allocator, ext);
+            if (ext.len > max_indexed_len or std.mem.indexOfScalar(u8, ext, '.') != null) {
+                try matcher.suffixes.append(allocator, ext);
                 continue;
             }
             const normalized = try allocator.dupe(u8, ext);
             _ = std.ascii.lowerString(normalized, normalized);
-            try matcher.exact.put(normalized, ext);
+            const entry = try matcher.exact.getOrPut(normalized);
+            if (!entry.found_existing) entry.value_ptr.* = ext;
         }
         return matcher;
     }
 
-    fn match(self: *const ChurnExtMatcher, path: []const u8) ?[]const u8 {
+    fn match(self: *const ExtMatcher, path: []const u8) ?[]const u8 {
         const base = std.fs.path.basename(path);
 
         var best: ?[]const u8 = null;
-        for (self.dotted.items) |ext| {
+        for (self.suffixes.items) |ext| {
             if (!basenameMatchesExt(base, ext)) continue;
             if (best == null or ext.len > best.?.len) best = ext;
         }
@@ -340,7 +333,7 @@ const ChurnExtMatcher = struct {
         const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return null;
         if (dot == 0 or dot == base.len - 1) return null;
         const raw_ext = base[dot + 1 ..];
-        var buf: [256]u8 = undefined;
+        var buf: [max_indexed_len]u8 = undefined;
         if (raw_ext.len > buf.len) return null;
         const normalized = buf[0..raw_ext.len];
         _ = std.ascii.lowerString(normalized, raw_ext);
@@ -382,15 +375,17 @@ fn isInsideGitRepo(allocator: std.mem.Allocator, io: std.Io) bool {
     return true;
 }
 
-fn matchesExtFilter(path: []const u8, allowed: []const []const u8) bool {
-    return matchedAllowedExt(path, allowed) != null;
-}
+const SourceFile = struct {
+    path: []const u8,
+    ext: []const u8,
+    counts: ?lang_plugins.LineCount = null,
+};
 
 fn collectFilesGit(
     allocator: std.mem.Allocator,
     io: std.Io,
-    out: *std.ArrayList([]const u8),
-    allowed: []const []const u8,
+    out: *std.ArrayList(SourceFile),
+    matcher: *const ExtMatcher,
     seen: *std.StringHashMap(void),
 ) !void {
     const max = 128 * 1024 * 1024;
@@ -403,11 +398,9 @@ fn collectFilesGit(
         var it = std.mem.splitScalar(u8, src, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
-            if (!matchesExtFilter(line, allowed)) continue;
-            if (seen.contains(line)) continue;
-            const copy = try allocator.dupe(u8, line);
-            try seen.put(copy, {});
-            try out.append(allocator, copy);
+            const ext = matcher.match(line) orelse continue;
+            if ((try seen.getOrPut(line)).found_existing) continue;
+            try out.append(allocator, .{ .path = line, .ext = ext });
         }
     }
 }
@@ -415,8 +408,8 @@ fn collectFilesGit(
 fn collectFilesWalk(
     allocator: std.mem.Allocator,
     io: std.Io,
-    out: *std.ArrayList([]const u8),
-    allowed: []const []const u8,
+    out: *std.ArrayList(SourceFile),
+    matcher: *const ExtMatcher,
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
@@ -426,9 +419,9 @@ fn collectFilesWalk(
 
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        if (!matchesExtFilter(entry.path, allowed)) continue;
+        const ext = matcher.match(entry.path) orelse continue;
         const copy = try allocator.dupe(u8, entry.path);
-        try out.append(allocator, copy);
+        try out.append(allocator, .{ .path = copy, .ext = ext });
     }
 }
 
@@ -949,21 +942,14 @@ fn newNode(
     return n;
 }
 
-fn getOrCreateChild(
-    allocator: std.mem.Allocator,
-    parent: *Node,
-    name: []const u8,
-    is_dir: bool,
-) !*Node {
-    for (parent.children.items) |c| {
-        if (std.mem.eql(u8, c.name, name)) return c;
-    }
-    const n = try newNode(allocator, name, is_dir);
-    try parent.children.append(allocator, n);
-    return n;
+fn addChild(allocator: std.mem.Allocator, parent: *Node, name: []const u8, is_dir: bool) !*Node {
+    const child = try newNode(allocator, name, is_dir);
+    try parent.children.append(allocator, child);
+    return child;
 }
 
 fn buildTree(allocator: std.mem.Allocator, files: []const FileCount) !*Node {
+    var dirs = std.StringHashMap(*Node).init(allocator);
     const root = try newNode(allocator, ".", true);
     for (files) |f| {
         root.code += f.code_count;
@@ -976,12 +962,19 @@ fn buildTree(allocator: std.mem.Allocator, files: []const FileCount) !*Node {
         }
 
         var cursor = root;
+        var end: usize = 0;
         var it = std.mem.splitScalar(u8, f.path, '/');
         var part_opt = it.next();
         while (part_opt) |part| {
             const next = it.next();
             const is_file = (next == null);
-            const node = try getOrCreateChild(allocator, cursor, part, !is_file);
+            end += part.len;
+            const node = if (is_file) try addChild(allocator, cursor, part, false) else blk: {
+                const entry = try dirs.getOrPut(f.path[0..end]);
+                if (!entry.found_existing) entry.value_ptr.* = try addChild(allocator, cursor, part, true);
+                break :blk entry.value_ptr.*;
+            };
+            end += 1;
             node.code += f.code_count;
             node.test_c += f.test_count;
             node.comment_c += f.comment_count;
@@ -1061,8 +1054,9 @@ fn printTree(
         try w.writeByte('\n');
     }
 
+    if (node.children.items.len == 0) return;
     const new_prefix = if (is_root)
-        try allocator.dupe(u8, "")
+        ""
     else blk: {
         const ext = if (is_last) "    " else "│   ";
         break :blk try std.mem.concat(allocator, u8, &.{ prefix, ext });
@@ -1806,10 +1800,12 @@ fn runBlameWorker(ctx: *BlameContext, work: *BlameWorkerState) void {
     }
 }
 
-fn blameJobCount(file_count: usize) usize {
+const max_jobs = 8;
+
+fn jobCount(file_count: usize) usize {
     if (file_count <= 1) return 1;
     const cpus = std.Thread.getCpuCount() catch 1;
-    return @max(1, @min(file_count, @min(cpus, 8)));
+    return @max(1, @min(file_count, @min(cpus, max_jobs)));
 }
 
 fn lessAuthorByExtTotalDesc(_: void, a: AuthorRow, b: AuthorRow) bool {
@@ -1867,8 +1863,8 @@ fn collectLineAuthorRows(
         runBlameFile(&ctx, &states.items[0]);
     } else {
         var work = BlameWorkerState{ .states = states.items };
-        const job_count = blameJobCount(states.items.len);
-        var thread_buf: [8]std.Thread = undefined;
+        const job_count = jobCount(states.items.len);
+        var thread_buf: [max_jobs]std.Thread = undefined;
         const threads = thread_buf[0..job_count];
         for (threads) |*thread| {
             thread.* = try std.Thread.spawn(.{}, runBlameWorker, .{ &ctx, &work });
@@ -1902,7 +1898,7 @@ fn parseChurnNumstatLine(
     allocator: std.mem.Allocator,
     rows: *std.ArrayList(ChurnRow),
     index: *std.StringHashMap(usize),
-    matcher: *const ChurnExtMatcher,
+    matcher: *const ExtMatcher,
     line: []const u8,
 ) !void {
     var fields = std.mem.splitScalar(u8, line, '\t');
@@ -1920,9 +1916,8 @@ fn parseChurnNumstatLine(
 fn collectChurnRows(
     allocator: std.mem.Allocator,
     io: std.Io,
-    allowed: []const []const u8,
+    matcher: *const ExtMatcher,
 ) !?[]ChurnRow {
-    const matcher = try ChurnExtMatcher.init(allocator, allowed);
     const argv = &.{ "git", "log", "--all", "--no-merges", "--numstat", "--no-renames", "--format=" };
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -1954,7 +1949,7 @@ fn collectChurnRows(
             },
         };
         const line = line_opt orelse break;
-        try parseChurnNumstatLine(allocator, &rows, &index, &matcher, line);
+        try parseChurnNumstatLine(allocator, &rows, &index, matcher, line);
     }
 
     const term = child.wait(io) catch return null;
@@ -1968,6 +1963,41 @@ fn collectChurnRows(
 }
 
 // ---------- main ----------
+
+const CountWork = struct {
+    sources: []SourceFile,
+    io: std.Io,
+    options: CountOptions,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn run(work: *CountWork) void {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        while (true) {
+            const i = work.next.fetchAdd(1, .monotonic);
+            if (i >= work.sources.len) return;
+            const source = &work.sources[i];
+            defer _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
+            const content = std.Io.Dir.cwd().readFileAlloc(work.io, source.path, scratch.allocator(), .limited(128 * 1024 * 1024)) catch continue;
+            const plugin = lang_plugins.resolve(source.ext);
+            source.counts = lang_plugins.countFile(content, lang_plugins.isTestPath(source.path, plugin), plugin, work.options);
+        }
+    }
+};
+
+fn countSources(io: std.Io, sources: []SourceFile, options: CountOptions) void {
+    var work = CountWork{ .sources = sources, .io = io, .options = options };
+    // Amortize thread startup across at least eight files per worker.
+    const jobs = jobCount(sources.len / 8);
+    var workers: [max_jobs - 1]std.Thread = undefined;
+    var started: usize = 0;
+    for (workers[0 .. jobs - 1]) |*thread| {
+        thread.* = std.Thread.spawn(.{}, CountWork.run, .{&work}) catch break;
+        started += 1;
+    }
+    work.run();
+    for (workers[0..started]) |worker| worker.join();
+}
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -2021,12 +2051,13 @@ pub fn main(init: std.process.Init) !void {
     const allowed = try buildAllowedExts(allocator, &opts);
 
     const inside_git = isInsideGitRepo(allocator, io);
-    var files_raw: std.ArrayList([]const u8) = .empty;
+    const matcher = try ExtMatcher.init(allocator, allowed.items);
+    var sources: std.ArrayList(SourceFile) = .empty;
     if (inside_git) {
         var seen = std.StringHashMap(void).init(allocator);
-        try collectFilesGit(allocator, io, &files_raw, allowed.items, &seen);
+        try collectFilesGit(allocator, io, &sources, &matcher, &seen);
     } else {
-        try collectFilesWalk(allocator, io, &files_raw, allowed.items);
+        try collectFilesWalk(allocator, io, &sources, &matcher);
     }
 
     var files: std.ArrayList(FileCount) = .empty;
@@ -2037,13 +2068,10 @@ pub fn main(init: std.process.Init) !void {
     var total_decisions: u64 = 0;
     var total_functions: u64 = 0;
 
-    for (files_raw.items) |path| {
-        const content = std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(128 * 1024 * 1024)) catch continue;
-        defer init.gpa.free(content);
-        const matched_ext = matchedAllowedExt(path, allowed.items) orelse continue;
-        const plugin = lang_plugins.resolve(matched_ext);
-        const force_test = lang_plugins.isTestPath(path, plugin);
-        const c = lang_plugins.countFile(content, force_test, plugin, count_opts);
+    countSources(io, sources.items, count_opts);
+    try files.ensureTotalCapacity(allocator, sources.items.len);
+    for (sources.items) |source| {
+        const c = source.counts orelse continue;
         total_code += c.code_count;
         total_test += c.test_count;
         total_comment += c.comment_count;
@@ -2052,9 +2080,9 @@ pub fn main(init: std.process.Init) !void {
             total_decisions += c.decisions;
             total_functions += c.functions;
         }
-        try files.append(allocator, .{
-            .path = path,
-            .ext = matched_ext,
+        files.appendAssumeCapacity(.{
+            .path = source.path,
+            .ext = source.ext,
             .test_count = c.test_count,
             .comment_count = c.comment_count,
             .blank_count = c.blank_count,
@@ -2085,7 +2113,7 @@ pub fn main(init: std.process.Init) !void {
         if (!inside_git) {
             churn_note = "churn unavailable: not inside a git repository";
         } else {
-            if (try collectChurnRows(allocator, io, allowed.items)) |churn_rows| {
+            if (try collectChurnRows(allocator, io, &matcher)) |churn_rows| {
                 if (churn_rows.len == 0) {
                     churn_note = "churn unavailable: no matching file types in commit history";
                 } else {
@@ -2223,13 +2251,15 @@ fn w_noFiles(w: *std.Io.Writer, color: Color) !void {
 
 // ---------- tests ----------
 
-test "matchedAllowedExt - case insensitive and multi-dot" {
-    const allowed = [_][]const u8{ "rs", "app.src", "py" };
+test "ExtMatcher preserves first spelling and prefers longest extension" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const matcher = try ExtMatcher.init(arena.allocator(), &.{ "rs", "RS", "src", "app.src", "py" });
 
-    try std.testing.expectEqualStrings("rs", matchedAllowedExt("src/LIB.RS", &allowed).?);
-    try std.testing.expectEqualStrings("app.src", matchedAllowedExt("src/demo.APP.SRC", &allowed).?);
-    try std.testing.expectEqualStrings("py", matchedAllowedExt("src/tool.Py", &allowed).?);
-    try std.testing.expect(matchedAllowedExt("src/.rs", &allowed) == null);
+    try std.testing.expectEqualStrings("rs", matcher.match("src/LIB.RS").?);
+    try std.testing.expectEqualStrings("app.src", matcher.match("src/demo.APP.SRC").?);
+    try std.testing.expectEqualStrings("py", matcher.match("src/tool.Py").?);
+    try std.testing.expect(matcher.match("src/.rs") == null);
 }
 
 test "splitCommaAppend - strips leading dot" {
