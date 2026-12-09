@@ -4,6 +4,7 @@ pub const CountOptions = struct {
     show_comments: bool = true,
     show_blanks: bool = false,
     count_symbol_only: bool = false,
+    count_complexity: bool = false,
 };
 
 pub const LineCount = struct {
@@ -542,7 +543,7 @@ pub fn countFile(
             line = line[0 .. line.len - 1];
         }
 
-        scanLineComplexity(line, plugin, &complexity_state, &decisions, &functions);
+        if (opts.count_complexity) scanLineComplexity(line, plugin, &complexity_state, &decisions, &functions);
         updateInlineTestStateBeforeLine(line, plugin, force_test, &state);
         const analysis = analyzeLine(line, plugin, &state);
 
@@ -1149,7 +1150,7 @@ test "countFile - complexity counts functions and decisions" {
         \\// fn ignored() void { if (false) {} }
         \\fn beta() void {}
     ;
-    const result = countFile(src, false, resolve("zig"), .{});
+    const result = countFile(src, false, resolve("zig"), .{ .count_complexity = true });
     try std.testing.expectEqual(@as(u64, 2), result.functions);
     try std.testing.expectEqual(@as(u64, 2), result.decisions);
 }
@@ -1163,7 +1164,7 @@ test "countFile - complexity skips block comments and detects c-like functions" 
         \\if (not_a_function) {
         \\}
     ;
-    const result = countFile(src, false, resolve("c"), .{});
+    const result = countFile(src, false, resolve("c"), .{ .count_complexity = true });
     try std.testing.expectEqual(@as(u64, 1), result.functions);
     try std.testing.expectEqual(@as(u64, 3), result.decisions);
 }

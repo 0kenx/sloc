@@ -80,7 +80,7 @@ nix run . -- --summary
 ```
 sloc [-a ext1,ext2] [-e ext1,ext2] [-o ext1,ext2] [-d] [-s] [-n] [-c] [-b] [-p] [-l] [-r] [-x]
      [--line-authors] [--churn] [--complexity] [--top-complexity[=N]]
-     [--top-lines[=N]] [-V] [-h]
+     [--top-lines[=N]] [-v|-V] [-h]
 
   -a, --add ext1,ext2     Include additional file extensions
   -e, --exclude ext1,ext2 Exclude specified file extensions
@@ -96,7 +96,7 @@ sloc [-a ext1,ext2] [-e ext1,ext2] [-o ext1,ext2] [-d] [-s] [-n] [-c] [-b] [-p] 
   -x, --complexity        Show average cyclomatic complexity per function
       --top-complexity[=N] List top files by average complexity (default: 5)
       --top-lines[=N]      List top files by total line count (default: 5)
-  -V, --version           Show version
+  -v, -V, --version       Show version
   -h, --help              Show help
 ```
 

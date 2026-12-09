@@ -74,11 +74,12 @@ const RenderOptions = struct {
 const ArgError = error{ MissingValue, InvalidValue, UnknownOption };
 const default_top_n: usize = 5;
 
-fn parseArgs(allocator: std.mem.Allocator, argv: []const []const u8) !Options {
+fn parseArgs(allocator: std.mem.Allocator, argv: []const []const u8, invalid_arg: *[]const u8) !Options {
     var opts = Options{};
     var i: usize = 1; // skip program name
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
+        errdefer invalid_arg.* = a;
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             opts.help = true;
         } else if (std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--descending")) {
@@ -104,7 +105,7 @@ fn parseArgs(allocator: std.mem.Allocator, argv: []const []const u8) !Options {
             opts.show_complexity = true;
         } else if (try takeOptionalCountArg(argv, &i, a, "--top-lines")) |n| {
             opts.top_lines = n;
-        } else if (std.mem.eql(u8, a, "-V") or std.mem.eql(u8, a, "--version")) {
+        } else if (std.mem.eql(u8, a, "--version")) {
             opts.version = true;
         } else if (try takeValueArg(argv, &i, a, "-a", "--add")) |v| {
             try opts.add.append(allocator, v);
@@ -113,7 +114,6 @@ fn parseArgs(allocator: std.mem.Allocator, argv: []const []const u8) !Options {
         } else if (try takeValueArg(argv, &i, a, "-o", "--only")) |v| {
             try opts.only.append(allocator, v);
         } else if (try takeShortFlagBundle(a, &opts)) {} else {
-            std.debug.print("sloc: unknown option: {s}\n", .{a});
             return ArgError.UnknownOption;
         }
     }
@@ -128,7 +128,7 @@ fn takeValueArg(
     long: []const u8,
 ) !?[]const u8 {
     if (std.mem.eql(u8, a, short) or std.mem.eql(u8, a, long)) {
-        if (i.* + 1 >= argv.len) return ArgError.MissingValue;
+        if (i.* + 1 >= argv.len or std.mem.startsWith(u8, argv[i.* + 1], "-")) return ArgError.MissingValue;
         i.* += 1;
         return argv[i.*];
     }
@@ -182,7 +182,7 @@ fn applyShortFlag(flag: u8, opts: *Options) !void {
         'h' => opts.help = true,
         'd' => opts.descending = true,
         's' => opts.summary = true,
-        'V' => opts.version = true,
+        'v', 'V' => opts.version = true,
         'n' => opts.split_tests = false,
         'c' => opts.show_comments = false,
         'b' => opts.show_blanks = true,
@@ -209,7 +209,7 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\            [--split-tests|--no-split-tests] [--comments|--no-comments]
         \\            [--blanks|--no-blanks] [--count-symbols|--no-count-symbols]
         \\            [--line-authors] [--churn] [--complexity]
-        \\            [--top-complexity[=N]] [--top-lines[=N]] [-V] [-h]
+        \\            [--top-complexity[=N]] [--top-lines[=N]] [-v|-V] [-h]
         \\Count code, test, and comment lines by default. Blank lines and symbol-only
         \\lines are excluded unless enabled.
         \\
@@ -232,7 +232,7 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\      --comments          Show comment-line counts (default: on)
         \\      --no-blanks         Exclude blank lines from counts and output
         \\      --no-count-symbols  Exclude symbol-only lines from counts
-        \\  -V, --version           Display version information
+        \\  -v, -V, --version       Display version information
         \\  -h, --help              Display this help message
         \\                          Short flags can be combined, e.g. -ncblrx
         \\
@@ -1839,6 +1839,7 @@ fn collectLineAuthorRows(
     io: std.Io,
     files: []const FileCount,
     count_opts: CountOptions,
+    content_allocator: std.mem.Allocator,
 ) ![]AuthorRow {
     const tracked_set_opt = try collectTrackedFileSet(allocator, io);
     var tracked_set = tracked_set_opt orelse return &[_]AuthorRow{};
@@ -1847,7 +1848,8 @@ fn collectLineAuthorRows(
     for (files) |file| {
         if (!tracked_set.contains(file.path)) continue;
         if (file.total() == 0) continue;
-        const content = std.Io.Dir.cwd().readFileAlloc(io, file.path, allocator, .limited(128 * 1024 * 1024)) catch continue;
+        const content = std.Io.Dir.cwd().readFileAlloc(io, file.path, content_allocator, .limited(128 * 1024 * 1024)) catch continue;
+        defer content_allocator.free(content);
         const plugin = lang_plugins.resolve(file.ext);
         const force_test = lang_plugins.isTestPath(file.path, plugin);
         const kinds = try lang_plugins.classifyFileLines(allocator, content, force_test, plugin, count_opts);
@@ -1979,13 +1981,16 @@ pub fn main(init: std.process.Init) !void {
 
     const argv = try init.minimal.args.toSlice(allocator);
 
-    var opts = parseArgs(allocator, argv) catch |err| switch (err) {
-        ArgError.MissingValue, ArgError.InvalidValue, ArgError.UnknownOption => {
-            try printHelp(stdout);
-            try stdout.flush();
-            std.process.exit(2);
-        },
-        else => return err,
+    var invalid_arg: []const u8 = undefined;
+    var opts = parseArgs(allocator, argv, &invalid_arg) catch |err| {
+        const message = switch (err) {
+            ArgError.UnknownOption => "unknown option",
+            ArgError.MissingValue => "missing value for option",
+            ArgError.InvalidValue => "invalid value for option",
+            else => return err,
+        };
+        std.debug.print("sloc: {s}: {s}\n", .{ message, invalid_arg });
+        std.process.exit(2);
     };
 
     if (opts.help) {
@@ -2005,6 +2010,7 @@ pub fn main(init: std.process.Init) !void {
         .show_comments = opts.show_comments,
         .show_blanks = opts.show_blanks,
         .count_symbol_only = opts.count_symbol_only,
+        .count_complexity = opts.show_complexity,
     };
     const render_opts = RenderOptions{
         .split_tests = opts.split_tests,
@@ -2032,7 +2038,8 @@ pub fn main(init: std.process.Init) !void {
     var total_functions: u64 = 0;
 
     for (files_raw.items) |path| {
-        const content = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(128 * 1024 * 1024)) catch continue;
+        const content = std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(128 * 1024 * 1024)) catch continue;
+        defer init.gpa.free(content);
         const matched_ext = matchedAllowedExt(path, allowed.items) orelse continue;
         const plugin = lang_plugins.resolve(matched_ext);
         const force_test = lang_plugins.isTestPath(path, plugin);
@@ -2063,7 +2070,7 @@ pub fn main(init: std.process.Init) !void {
         if (!inside_git) {
             author_note = "line authors unavailable: not inside a git repository";
         } else {
-            const author_rows = try collectLineAuthorRows(allocator, io, files.items, count_opts);
+            const author_rows = try collectLineAuthorRows(allocator, io, files.items, count_opts, init.gpa);
             if (author_rows.len == 0) {
                 author_note = "line authors unavailable: git blame returned no tracked counted lines";
             } else {
@@ -2247,14 +2254,26 @@ test "commaWidth and writeCommaU64" {
 }
 
 test "parseArgs - version flag" {
-    const argv = [_][]const u8{ "sloc", "--version" };
-    const opts = try parseArgs(std.testing.allocator, &argv);
-    try std.testing.expect(opts.version);
+    var invalid_arg: []const u8 = undefined;
+    for ([_][]const u8{ "-v", "-V", "--version", "-sv" }) |flag| {
+        const opts = try parseArgs(std.testing.allocator, &.{ "sloc", flag }, &invalid_arg);
+        try std.testing.expect(opts.version);
+    }
+}
+
+test "parseArgs - rejects unknown options before running any report" {
+    var invalid_arg: []const u8 = undefined;
+    for ([_][]const u8{ "--unknown", "-z", "-svz" }) |flag| {
+        try std.testing.expectError(ArgError.UnknownOption, parseArgs(std.testing.allocator, &.{ "sloc", "-v", flag }, &invalid_arg));
+        try std.testing.expectEqualStrings(flag, invalid_arg);
+    }
+    try std.testing.expectError(ArgError.MissingValue, parseArgs(std.testing.allocator, &.{ "sloc", "--only", "--unknown" }, &invalid_arg));
 }
 
 test "parseArgs - count toggles and short bundle" {
+    var invalid_arg: []const u8 = undefined;
     const argv = [_][]const u8{ "sloc", "-ncbp", "--comments" };
-    const opts = try parseArgs(std.testing.allocator, &argv);
+    const opts = try parseArgs(std.testing.allocator, &argv, &invalid_arg);
     try std.testing.expect(!opts.split_tests);
     try std.testing.expect(opts.show_comments);
     try std.testing.expect(opts.show_blanks);
@@ -2262,23 +2281,26 @@ test "parseArgs - count toggles and short bundle" {
 }
 
 test "parseArgs - git report flags" {
+    var invalid_arg: []const u8 = undefined;
     const argv = [_][]const u8{ "sloc", "-lr" };
-    const opts = try parseArgs(std.testing.allocator, &argv);
+    const opts = try parseArgs(std.testing.allocator, &argv, &invalid_arg);
     try std.testing.expect(opts.line_authors);
     try std.testing.expect(opts.churn);
 }
 
 test "parseArgs - complexity and top list flags" {
+    var invalid_arg: []const u8 = undefined;
     const argv = [_][]const u8{ "sloc", "-x", "--top-complexity=10", "--top-lines", "7" };
-    const opts = try parseArgs(std.testing.allocator, &argv);
+    const opts = try parseArgs(std.testing.allocator, &argv, &invalid_arg);
     try std.testing.expect(opts.show_complexity);
     try std.testing.expectEqual(@as(?usize, 10), opts.top_complexity);
     try std.testing.expectEqual(@as(?usize, 7), opts.top_lines);
 }
 
 test "parseArgs - bare top complexity uses default and implies column" {
+    var invalid_arg: []const u8 = undefined;
     const argv = [_][]const u8{ "sloc", "--top-complexity" };
-    const opts = try parseArgs(std.testing.allocator, &argv);
+    const opts = try parseArgs(std.testing.allocator, &argv, &invalid_arg);
     try std.testing.expect(opts.show_complexity);
     try std.testing.expectEqual(@as(?usize, default_top_n), opts.top_complexity);
 }
