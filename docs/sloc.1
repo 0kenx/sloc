@@ -18,8 +18,14 @@ sloc \- count source lines of code, comments, and tests
 [\fB--line-authors\fR]
 [\fB--churn\fR]
 [\fB--complexity\fR]
+[\fB--p99-complexity\fR]
 [\fB--top-complexity\fR[\fB=\fIN\fR]]
+[\fB--complexity-lang\fR \fILANG\fR[,\fILANG\fR...]]
 [\fB--top-lines\fR[\fB=\fIN\fR]]
+[\fB--max-file-length\fR]
+[\fB--files-over\fR \fIN\fR]
+[\fB--no-length-tests\fR]
+[\fB--no-length-comments\fR]
 [\fB-v\fR|\fB-V\fR]
 [\fB-h\fR]
 .SH DESCRIPTION
@@ -46,7 +52,7 @@ Only include the listed file extensions. This overrides \fB--add\fR and
 Display results in descending order by total counted lines.
 .TP
 .BR -s ", " --summary
-Print only totals by file type.
+Skip the file tree or flat file list. Print the summary and requested reports.
 .TP
 .BR -n ", " --no-split-tests
 Merge test lines into the main code or lines column.
@@ -95,9 +101,36 @@ per-function attribution. Files with no detected functions show \fBn/a\fR.
 List the top files by \fBCX/FN\fR after the file-type summary. When \fIN\fR is
 omitted, 5 files are shown. This also enables \fB--complexity\fR.
 .TP
+.BR --complexity-lang " \fILANG\fR[,\fILANG\fR...]"
+Filter \fB--top-complexity\fR by case-insensitive extensions or language
+names such as \fBrust\fR, \fBpython\fR, \fBjavascript\fR, and \fBtypescript\fR.
+.TP
+.BR --p99-complexity
+Show the 99th percentile of file \fBCX/FN\fR values for each file type and
+overall. Each file with detected functions contributes one value. For
+\fIn\fR values, use rank ceil(0.99 times \fIn\fR) in ascending order.
+Show \fBn/a\fR when there are no values.
+.TP
 .BR --top-lines "[=\fIN\fR]"
 List the top files by total counted lines after the file-type summary. When
 \fIN\fR is omitted, 5 files are shown.
+.TP
+.BR --max-file-length
+Show the longest file's counted lines and path.
+.TP
+.BR --files-over " \fIN\fR"
+List files with more than \fIN\fR counted lines, longest first.
+.TP
+.BR --length-tests ", " --no-length-tests
+Include or exclude test lines from file length reports, including inline
+test blocks. The default is to include test lines.
+.TP
+.BR --length-comments ", " --no-length-comments
+Include or exclude counted comment lines from file length reports. The
+default is to include them unless \fB--no-comments\fR is set.
+.IP
+File length reports also honor \fB--blanks\fR and \fB--count-symbols\fR.
+Equal lengths are ordered by path.
 .TP
 .BR -v ", " -V ", " --version
 Print the program version.

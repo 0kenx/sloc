@@ -57,8 +57,14 @@ const Options = struct {
     line_authors: bool = false,
     churn: bool = false,
     show_complexity: bool = false,
+    p99_complexity: bool = false,
     top_complexity: ?usize = null,
+    complexity_langs: std.ArrayList([]const u8) = .empty,
     top_lines: ?usize = null,
+    max_file_length: bool = false,
+    files_over: ?u64 = null,
+    length_tests: bool = true,
+    length_comments: bool = true,
     version: bool = false,
     help: bool = false,
 };
@@ -100,11 +106,25 @@ fn parseArgs(allocator: std.mem.Allocator, argv: []const []const u8, invalid_arg
             opts.churn = true;
         } else if (std.mem.eql(u8, a, "--complexity")) {
             opts.show_complexity = true;
+        } else if (std.mem.eql(u8, a, "--p99-complexity")) {
+            opts.p99_complexity = true;
         } else if (try takeOptionalCountArg(argv, &i, a, "--top-complexity")) |n| {
             opts.top_complexity = n;
             opts.show_complexity = true;
+        } else if (try takeValueArg(argv, &i, a, null, "--complexity-lang")) |v| {
+            const previous_len = opts.complexity_langs.items.len;
+            try splitCommaAppend(allocator, &opts.complexity_langs, v);
+            if (opts.complexity_langs.items.len == previous_len) return ArgError.InvalidValue;
         } else if (try takeOptionalCountArg(argv, &i, a, "--top-lines")) |n| {
             opts.top_lines = n;
+        } else if (std.mem.eql(u8, a, "--max-file-length")) {
+            opts.max_file_length = true;
+        } else if (try takeValueArg(argv, &i, a, null, "--files-over")) |v| {
+            opts.files_over = std.fmt.parseUnsigned(u64, v, 10) catch return ArgError.InvalidValue;
+        } else if (takeToggleFlag(a, "--length-tests", "--no-length-tests")) |v| {
+            opts.length_tests = v;
+        } else if (takeToggleFlag(a, "--length-comments", "--no-length-comments")) |v| {
+            opts.length_comments = v;
         } else if (std.mem.eql(u8, a, "--version")) {
             opts.version = true;
         } else if (try takeValueArg(argv, &i, a, "-a", "--add")) |v| {
@@ -124,10 +144,10 @@ fn takeValueArg(
     argv: []const []const u8,
     i: *usize,
     a: []const u8,
-    short: []const u8,
+    short: ?[]const u8,
     long: []const u8,
 ) !?[]const u8 {
-    if (std.mem.eql(u8, a, short) or std.mem.eql(u8, a, long)) {
+    if (std.mem.eql(u8, a, long) or (short != null and std.mem.eql(u8, a, short.?))) {
         if (i.* + 1 >= argv.len or std.mem.startsWith(u8, argv[i.* + 1], "-")) return ArgError.MissingValue;
         i.* += 1;
         return argv[i.*];
@@ -137,8 +157,8 @@ fn takeValueArg(
         return a[long.len + 1 ..];
     }
     // -sVALUE
-    if (a.len > short.len and std.mem.startsWith(u8, a, short)) {
-        return a[short.len..];
+    if (short) |flag| {
+        if (a.len > flag.len and std.mem.startsWith(u8, a, flag)) return a[flag.len..];
     }
     return null;
 }
@@ -209,7 +229,9 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\            [--split-tests|--no-split-tests] [--comments|--no-comments]
         \\            [--blanks|--no-blanks] [--count-symbols|--no-count-symbols]
         \\            [--line-authors] [--churn] [--complexity]
-        \\            [--top-complexity[=N]] [--top-lines[=N]] [-v|-V] [-h]
+        \\            [--top-complexity[=N]] [--complexity-lang LANG[,LANG...]] [--p99-complexity]
+        \\            [--top-lines[=N]] [--max-file-length] [--files-over N]
+        \\            [--no-length-tests] [--no-length-comments] [-v|-V] [-h]
         \\Count code, test, and comment lines by default. Blank lines and symbol-only
         \\lines are excluded unless enabled.
         \\
@@ -218,7 +240,7 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\  -e, --exclude ext1,ext2 Exclude specified file extensions
         \\  -o, --only ext1,ext2    Include ONLY the specified extensions (overrides -a and -e)
         \\  -d, --descending        Display results in descending order by line count
-        \\  -s, --summary           Summary mode - only show totals
+        \\  -s, --summary           Skip the file tree or flat file list
         \\  -n, --no-split-tests    Merge test lines into the main code/lines column
         \\  -c, --no-comments       Exclude comment lines from counts and output
         \\  -b, --blanks            Show blank-line counts (default: off)
@@ -227,7 +249,13 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\  -r, --churn             Use git log to show added/deleted churn by file type
         \\  -x, --complexity        Show average cyclomatic complexity per function
         \\      --top-complexity[=N] List top files by average complexity (default: 5)
+        \\      --complexity-lang LANG[,LANG...]  Filter --top-complexity by language or extension
+        \\      --p99-complexity     Show the 99th percentile of file CX/FN in the summary
         \\      --top-lines[=N]      List top files by total line count (default: 5)
+        \\      --max-file-length   Show the longest file by counted lines
+        \\      --files-over N      List files with more than N counted lines
+        \\      --[no-]length-tests     Include test lines in file length reports (default: on)
+        \\      --[no-]length-comments  Include counted comments in file length reports (default: on)
         \\      --split-tests       Show separate code and test columns (default: on)
         \\      --comments          Show comment-line counts (default: on)
         \\      --no-blanks         Exclude blank lines from counts and output
@@ -1084,6 +1112,7 @@ const ExtRow = struct {
     blank_c: u64,
     decisions: u64 = 0,
     functions: u64 = 0,
+    p99_complexity: ?u64 = null,
     added: u64 = 0,
     deleted: u64 = 0,
 
@@ -1139,6 +1168,13 @@ fn summaryExtensions(
     return list;
 }
 
+fn p99Complexity(scores: []u64) ?u64 {
+    if (scores.len == 0) return null;
+    std.mem.sort(u64, scores, {}, std.sort.desc(u64));
+    // The nearest rank is ceil(0.99 * len), counting from the lowest score.
+    return scores[scores.len / 100];
+}
+
 fn printExtensionTable(
     w: *std.Io.Writer,
     allocator: std.mem.Allocator,
@@ -1152,6 +1188,7 @@ fn printExtensionTable(
     descending: bool,
     opts: RenderOptions,
     show_complexity: bool,
+    show_p99_complexity: bool,
     color: Color,
 ) !void {
     const empty_author_rows = [_]AuthorRow{};
@@ -1163,6 +1200,7 @@ fn printExtensionTable(
 
     const exts = try summaryExtensions(allocator, files, churn_rows);
     const rows = try allocator.alloc(ExtRow, exts.items.len);
+    const scores = if (show_p99_complexity) try allocator.alloc(u64, files.len) else null;
     for (exts.items, 0..) |e, i| {
         var ec: u64 = 0;
         var et: u64 = 0;
@@ -1170,6 +1208,7 @@ fn printExtensionTable(
         var eb: u64 = 0;
         var ed: u64 = 0;
         var ef: u64 = 0;
+        var sample_count: usize = 0;
         for (files) |f| {
             if (!asciiEqlIgnoreCase(f.ext, e)) continue;
             ec += f.code_count;
@@ -1179,6 +1218,10 @@ fn printExtensionTable(
             if (f.functions > 0) {
                 ed += f.decisions;
                 ef += f.functions;
+                if (scores) |scratch| {
+                    scratch[sample_count] = f.complexityTenths().?;
+                    sample_count += 1;
+                }
             }
         }
         const churn = churnForExt(churn_rows, e);
@@ -1190,10 +1233,21 @@ fn printExtensionTable(
             .blank_c = eb,
             .decisions = ed,
             .functions = ef,
+            .p99_complexity = if (scores) |scratch| p99Complexity(scratch[0..sample_count]) else null,
             .added = churn.added,
             .deleted = churn.deleted,
         };
     }
+
+    const total_p99 = if (scores) |scratch| total: {
+        var sample_count: usize = 0;
+        for (files) |f| {
+            const score = f.complexityTenths() orelse continue;
+            scratch[sample_count] = score;
+            sample_count += 1;
+        }
+        break :total p99Complexity(scratch[0..sample_count]);
+    } else null;
 
     if (descending) {
         std.mem.sort(ExtRow, rows, {}, struct {
@@ -1247,8 +1301,11 @@ fn printExtensionTable(
         total_functions += r.functions;
     }
     var complexity_width: usize = @max(@as(usize, 5), complexityCellWidth(complexityTenthsFor(total_decisions, total_functions)));
+    const p99_label = "P99 CX/FN";
+    var p99_width = @max(p99_label.len, complexityCellWidth(total_p99));
     for (rows) |r| {
         complexity_width = @max(complexity_width, complexityCellWidth(r.complexityTenths()));
+        p99_width = @max(p99_width, complexityCellWidth(r.p99_complexity));
     }
     const bar_width: usize = 20;
 
@@ -1263,6 +1320,10 @@ fn printExtensionTable(
     if (show_complexity) {
         try w.writeAll("  ");
         try writeRightHeader(w, "CX/FN", complexity_width, color);
+    }
+    if (show_p99_complexity) {
+        try w.writeAll("  ");
+        try writeRightHeader(w, p99_label, p99_width, color);
     }
     if (show_churn) {
         try w.writeAll("  ");
@@ -1287,7 +1348,8 @@ fn printExtensionTable(
         @as(usize, 2) + added_width + 2 + deleted_width + 2 + net_width + 2 + churn_width
     else
         @as(usize, 0);
-    const complexity_rule_width = if (show_complexity) @as(usize, 2) + complexity_width else @as(usize, 0);
+    const complexity_rule_width = (if (show_complexity) 2 + complexity_width else 0) +
+        (if (show_p99_complexity) 2 + p99_width else 0);
     const header_rule_width = visibleColumnWidth(widths, opts) + complexity_rule_width + churn_rule_width + 2 + max_ext + 1 + bar_width +
         if (show_author_bars) @as(usize, 24) else @as(usize, 0);
     try writeRule(w, header_rule_width, color);
@@ -1298,6 +1360,10 @@ fn printExtensionTable(
         if (show_complexity) {
             try w.writeAll("  ");
             try writeComplexityCell(w, r.complexityTenths(), complexity_width);
+        }
+        if (show_p99_complexity) {
+            try w.writeAll("  ");
+            try writeComplexityCell(w, r.p99_complexity, p99_width);
         }
         if (show_churn) {
             try w.writeAll("  ");
@@ -1335,6 +1401,10 @@ fn printExtensionTable(
         try w.writeAll("  ");
         try writeComplexityCell(w, complexityTenthsFor(total_decisions, total_functions), complexity_width);
     }
+    if (show_p99_complexity) {
+        try w.writeAll("  ");
+        try writeComplexityCell(w, total_p99, p99_width);
+    }
     if (show_churn) {
         try w.writeAll("  ");
         try writePlainPadded(w, total_added, added_width);
@@ -1352,17 +1422,39 @@ fn printExtensionTable(
 }
 
 fn lessByComplexityDesc(_: void, a: FileCount, b: FileCount) bool {
-    const ac = a.complexityTenths().?;
-    const bc = b.complexityTenths().?;
+    // The baseline of one per function cancels in the ratio comparison.
+    const ac = @as(u128, a.decisions) * b.functions;
+    const bc = @as(u128, b.decisions) * a.functions;
     if (ac != bc) return ac > bc;
     if (a.decisions != b.decisions) return a.decisions > b.decisions;
     if (a.functions != b.functions) return a.functions > b.functions;
     return std.mem.lessThan(u8, a.path, b.path);
 }
 
-fn lessTopLinesDesc(_: void, a: FileCount, b: FileCount) bool {
-    if (a.total() != b.total()) return a.total() > b.total();
-    return std.mem.lessThan(u8, a.path, b.path);
+fn matchesComplexityLanguage(ext: []const u8, filters: []const []const u8) bool {
+    if (filters.len == 0) return true;
+    const plugin = lang_plugins.resolve(ext);
+    const aliases = .{
+        .{ "javascript", &.{ "js", "jsx", "mjs", "cjs" } },
+        .{ "typescript", &.{ "ts", "tsx" } },
+        .{ "c++", &.{ "cc", "cpp", "cxx", "hh", "hpp", "hxx" } },
+        .{ "c#", &.{ "cs", "csx" } },
+        .{ "kotlin", &.{ "kt", "kts" } },
+    };
+    for (filters) |filter| {
+        if (asciiEqlIgnoreCase(ext, filter)) return true;
+        if (plugin) |lang| {
+            if (asciiEqlIgnoreCase(lang.name, filter)) return true;
+        }
+        inline for (aliases) |alias| {
+            if (asciiEqlIgnoreCase(alias[0], filter)) {
+                for (@as([]const []const u8, alias[1])) |e| {
+                    if (asciiEqlIgnoreCase(ext, e)) return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 fn writeTopHeading(w: *std.Io.Writer, title: []const u8, width: usize, color: Color) !void {
@@ -1378,6 +1470,7 @@ fn printTopComplexity(
     allocator: std.mem.Allocator,
     files: []const FileCount,
     limit: usize,
+    languages: []const []const u8,
     color: Color,
 ) !void {
     if (limit == 0) return;
@@ -1385,7 +1478,7 @@ fn printTopComplexity(
     const rows = try allocator.alloc(FileCount, files.len);
     var row_count: usize = 0;
     for (files) |f| {
-        if (f.functions == 0) continue;
+        if (f.functions == 0 or !matchesComplexityLanguage(f.ext, languages)) continue;
         rows[row_count] = f;
         row_count += 1;
     }
@@ -1410,7 +1503,10 @@ fn printTopComplexity(
     try writeTopHeading(w, "TOP COMPLEXITY (CX/FN)", score_width + 2 + path_width + 26, color);
     if (shown == 0) {
         try w.writeAll(color.dim);
-        try w.writeAll("No files with detected functions.\n");
+        try w.writeAll(if (languages.len == 0)
+            "No files with detected functions.\n"
+        else
+            "No files with detected functions in the selected languages.\n");
         try w.writeAll(color.reset);
         return;
     }
@@ -1432,40 +1528,93 @@ fn printTopComplexity(
     }
 }
 
-fn printTopLines(
+const FileLength = struct {
+    path: []const u8,
+    lines: u64,
+
+    fn lessThan(_: void, a: FileLength, b: FileLength) bool {
+        if (a.lines != b.lines) return a.lines > b.lines;
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
+};
+
+fn printFileLengths(
     w: *std.Io.Writer,
     allocator: std.mem.Allocator,
     files: []const FileCount,
-    limit: usize,
+    opts: Options,
     color: Color,
 ) !void {
-    if (limit == 0 or files.len == 0) return;
+    const list_lengths = opts.top_lines != null or opts.files_over != null;
+    if (!list_lengths and !opts.max_file_length) return;
 
-    const rows = try allocator.alloc(FileCount, files.len);
-    @memcpy(rows, files);
-    std.mem.sort(FileCount, rows, {}, lessTopLinesDesc);
-
-    const shown = @min(limit, rows.len);
-    var total_width: usize = 5;
-    var path_width: usize = 4;
-    var max_total: u64 = 0;
-    for (rows[0..shown]) |f| {
-        const total = f.total();
-        total_width = @max(total_width, commaWidth(total));
-        path_width = @max(path_width, f.path.len);
-        max_total = @max(max_total, total);
+    const rows = if (list_lengths) try allocator.alloc(FileLength, files.len) else null;
+    var longest: ?FileLength = null;
+    for (files, 0..) |f, i| {
+        const length = FileLength{
+            .path = f.path,
+            .lines = f.total() -
+                (if (opts.length_tests) 0 else f.test_count) -
+                (if (opts.length_comments) 0 else f.comment_count),
+        };
+        if (rows) |list| {
+            list[i] = length;
+        } else if (longest == null or FileLength.lessThan({}, length, longest.?)) {
+            longest = length;
+        }
+    }
+    if (rows) |list| {
+        std.mem.sort(FileLength, list, {}, FileLength.lessThan);
+        if (list.len > 0) longest = list[0];
     }
 
-    try writeTopHeading(w, "TOP FILES BY LINES", total_width + 2 + path_width + 22, color);
+    if (opts.max_file_length) {
+        try w.writeAll("\nMax file length: ");
+        if (longest) |length| {
+            try writeCommaU64(w, length.lines);
+            try w.print(" {s}  {s}\n", .{ if (length.lines == 1) "line" else "lines", length.path });
+        } else {
+            try w.writeAll("n/a\n");
+        }
+    }
+
+    const sorted = rows orelse return;
+    if (opts.top_lines) |limit| {
+        const shown = sorted[0..@min(limit, sorted.len)];
+        if (shown.len > 0) try printFileLengthList(w, shown, "TOP FILES BY LINES", color);
+    }
+    if (opts.files_over) |threshold| {
+        var end: usize = 0;
+        while (end < sorted.len and sorted[end].lines > threshold) : (end += 1) {}
+        const title = try std.fmt.allocPrint(allocator, "FILES OVER {d} {s}", .{ threshold, if (threshold == 1) "LINE" else "LINES" });
+        try printFileLengthList(w, sorted[0..end], title, color);
+    }
+}
+
+fn printFileLengthList(
+    w: *std.Io.Writer,
+    rows: []const FileLength,
+    title: []const u8,
+    color: Color,
+) !void {
+    const max_total = if (rows.len == 0) 0 else rows[0].lines;
+    const total_width = @max(5, commaWidth(max_total));
+    var path_width: usize = 4;
+    for (rows) |row| {
+        path_width = @max(path_width, row.path.len);
+    }
+
     const bar_width: usize = 20;
-    for (rows[0..shown]) |f| {
-        const total = f.total();
-        try writePlainPadded(w, total, total_width);
+    try w.writeByte('\n');
+    try writeTopHeading(w, title, @max(title.len, total_width + 2 + path_width + 2 + bar_width), color);
+    if (rows.len == 0) try w.writeAll("No files exceed the threshold.\n");
+    for (rows) |row| {
+        try writePlainPadded(w, row.lines, total_width);
         try w.writeAll("  ");
-        try w.writeAll(f.path);
-        if (path_width > f.path.len) try padSpaces(w, path_width - f.path.len);
+        try w.writeAll(row.path);
+        try padSpaces(w, path_width - row.path.len);
         try w.writeAll("  ");
-        try writeBar(w, total, max_total, bar_width, color);
+        try writeBar(w, row.lines, max_total, bar_width, color);
         try w.writeByte('\n');
     }
 }
@@ -2166,7 +2315,7 @@ pub fn main(init: std.process.Init) !void {
         .show_comments = opts.show_comments,
         .show_blanks = opts.show_blanks,
         .count_symbol_only = opts.count_symbol_only,
-        .count_complexity = opts.show_complexity,
+        .count_complexity = opts.show_complexity or opts.p99_complexity,
     };
     const render_opts = RenderOptions{
         .split_tests = opts.split_tests,
@@ -2263,8 +2412,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (files.items.len == 0 and churn_rows_opt == null) {
+    if (files.items.len == 0 and churn_rows_opt == null and !opts.p99_complexity) {
         try w_noFiles(stdout, color);
+        try printFileLengths(stdout, allocator, files.items, opts, color);
         try stdout.flush();
         return;
     }
@@ -2353,18 +2503,16 @@ pub fn main(init: std.process.Init) !void {
         opts.descending,
         render_opts,
         opts.show_complexity,
+        opts.p99_complexity,
         color,
     );
 
     if (opts.top_complexity) |limit| {
         try stdout.writeByte('\n');
-        try printTopComplexity(stdout, allocator, files.items, limit, color);
+        try printTopComplexity(stdout, allocator, files.items, limit, opts.complexity_langs.items, color);
     }
 
-    if (opts.top_lines) |limit| {
-        try stdout.writeByte('\n');
-        try printTopLines(stdout, allocator, files.items, limit, color);
-    }
+    try printFileLengths(stdout, allocator, files.items, opts, color);
 
     if (author_note) |note| {
         try stdout.writeAll(color.dim);
@@ -2471,6 +2619,41 @@ test "parseArgs - bare top complexity uses default and implies column" {
     const opts = try parseArgs(std.testing.allocator, &argv, &invalid_arg);
     try std.testing.expect(opts.show_complexity);
     try std.testing.expectEqual(@as(?usize, default_top_n), opts.top_complexity);
+}
+
+test "parseArgs - file report options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = &.{
+        "sloc",              "--max-file-length",    "--files-over=0",
+        "--no-length-tests", "--no-length-comments", "--length-comments",
+        "--complexity-lang", ".RS, javascript",      "--complexity-lang=python",
+        "--p99-complexity",
+    };
+    var invalid_arg: []const u8 = undefined;
+    const opts = try parseArgs(arena.allocator(), argv, &invalid_arg);
+    try std.testing.expect(opts.max_file_length);
+    try std.testing.expectEqual(@as(?u64, 0), opts.files_over);
+    try std.testing.expect(!opts.length_tests);
+    try std.testing.expect(opts.length_comments);
+    try std.testing.expect(opts.p99_complexity);
+    try std.testing.expect(!opts.show_complexity);
+    try std.testing.expect(matchesComplexityLanguage("rs", opts.complexity_langs.items));
+    try std.testing.expect(matchesComplexityLanguage("PYI", opts.complexity_langs.items));
+    try std.testing.expect(matchesComplexityLanguage("jsx", opts.complexity_langs.items));
+    try std.testing.expect(!matchesComplexityLanguage("tsx", opts.complexity_langs.items));
+    try std.testing.expectError(ArgError.InvalidValue, parseArgs(arena.allocator(), &.{ "sloc", "--files-over=-1" }, &invalid_arg));
+    try std.testing.expectError(ArgError.MissingValue, parseArgs(arena.allocator(), &.{ "sloc", "--files-over" }, &invalid_arg));
+}
+
+test "p99Complexity uses the nearest rank" {
+    var scores: [100]u64 = undefined;
+    @memset(scores[0..98], 10);
+    scores[98] = 23;
+    scores[99] = 50;
+    try std.testing.expectEqual(@as(?u64, 50), p99Complexity(scores[1..]));
+    try std.testing.expectEqual(@as(?u64, 23), p99Complexity(&scores));
+    try std.testing.expectEqual(@as(?u64, null), p99Complexity(&.{}));
 }
 
 test "appendGitFiles - NUL-separated paths keep special bytes and are deduplicated" {

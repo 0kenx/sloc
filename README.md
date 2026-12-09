@@ -81,14 +81,16 @@ nix run . -- --summary
 
 ```
 sloc [-a ext1,ext2] [-e ext1,ext2] [-o ext1,ext2] [-d] [-s] [-n] [-c] [-b] [-p] [-l] [-r] [-x]
-     [--line-authors] [--churn] [--complexity] [--top-complexity[=N]]
-     [--top-lines[=N]] [-v|-V] [-h]
+     [--line-authors] [--churn] [--complexity] [--p99-complexity]
+     [--top-complexity[=N]] [--complexity-lang LANG[,LANG...]]
+     [--top-lines[=N]] [--max-file-length] [--files-over N]
+     [--no-length-tests] [--no-length-comments] [-v|-V] [-h]
 
   -a, --add ext1,ext2     Include additional file extensions
   -e, --exclude ext1,ext2 Exclude specified file extensions
   -o, --only ext1,ext2    Include ONLY these extensions (overrides -a/-e)
   -d, --descending        Flat list sorted by total lines descending
-  -s, --summary           Just print totals
+  -s, --summary           Skip the file tree or flat file list
   -n, --no-split-tests    Merge test lines into the main code/lines column
   -c, --no-comments       Exclude comment lines from counts and output
   -b, --blanks            Show blank-line counts
@@ -97,7 +99,13 @@ sloc [-a ext1,ext2] [-e ext1,ext2] [-o ext1,ext2] [-d] [-s] [-n] [-c] [-b] [-p] 
   -r, --churn             Use git log to show added/deleted churn by file type
   -x, --complexity        Show average cyclomatic complexity per function
       --top-complexity[=N] List top files by average complexity (default: 5)
+      --complexity-lang LANG[,LANG...]  Filter --top-complexity by language or extension
+      --p99-complexity     Show the 99th percentile of file CX/FN in the summary
       --top-lines[=N]      List top files by total line count (default: 5)
+      --max-file-length   Show the longest file by counted lines
+      --files-over N      List files with more than N counted lines
+      --[no-]length-tests     Include test lines in file length reports (default: on)
+      --[no-]length-comments  Include counted comments in file length reports (default: on)
   -v, -V, --version       Show version
   -h, --help              Show help
 ```
@@ -134,8 +142,33 @@ operator lists; it is intended as a relative signal, not parser-grade
 per-function attribution.
 
 `--top-complexity[=N]` prints the top files by `CX/FN` after the file-type
-summary and implies `--complexity`. `--top-lines[=N]` prints the top files by
-total counted lines. Both default to 5 rows when `N` is omitted.
+summary and implies `--complexity`. It defaults to 5 rows when `N` is omitted.
+`--complexity-lang` filters this list by case-insensitive extensions or
+language names such as `rust`, `python`, `javascript`, or `typescript`.
+For example, `sloc -s --top-complexity=10 --complexity-lang rust,zig` ranks
+Rust and Zig files together while summarizing all scanned file types.
+
+`--p99-complexity` adds a `P99 CX/FN` column per file type and for the whole
+scan. Each file with detected functions contributes one `CX/FN` value.
+For `n` such files, p99 is the value at rank `ceil(0.99 × n)` in ascending
+order, or `n/a` when there are no values.
+
+### File length
+
+`--max-file-length` shows the longest file's line count and path.
+`--files-over N` lists every file with more than `N` counted lines, longest
+first. `--top-lines[=N]` shows at most `N` files and defaults to 5.
+For equal lengths, paths sort alphabetically.
+
+These reports include test and comment lines by default and honor
+`--no-comments`, `--blanks`, and `--count-symbols`. Use `--no-length-tests`
+and `--no-length-comments` to omit those lines from the length reports.
+Test lines include both test files and detected inline test blocks.
+`--length-tests` and `--length-comments` reset the length options.
+
+```sh
+sloc -s --max-file-length --files-over 500 --no-length-tests --no-length-comments
+```
 
 ### Default extensions
 
