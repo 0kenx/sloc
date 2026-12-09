@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 - 2026-12-09
+
+- Count files in parallel, speed up directory tree reports, and scan for complexity only when requested.
+- Include `.tla`, `.cfg`, and `.md` files by default. Count nonblank Markdown lines as comments.
+- Accept `-v` for version output and report invalid options on stderr with exit status 2.
+- Build Apple Silicon release archives on the macOS 15 runner.
+
 ## 1.1.0 - 2026-06-14
 
 - Added complexity reporting with `--complexity`, `--top-complexity`, and `--top-lines`.
