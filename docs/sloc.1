@@ -144,6 +144,10 @@ match patterns such as \fB*_test.*\fR, \fB*.spec.*\fR, \fBconftest.py\fR, and
 common JVM test suffixes. Zig \fBtest.zig\fR and \fBtests.zig\fR files are also
 treated as tests. Rust \fB#[cfg(test)] mod ...\fR and Zig \fBtest ... { }\fR
 blocks are counted as test lines even inside non-test files.
+The \fBspec\fR markers (\fBspec/\fR, \fBspecs/\fR, \fB*_spec.*\fR,
+\fB*.spec.*\fR) apply only to Ruby, JavaScript/TypeScript, CoffeeScript,
+Svelte, Vue, Crystal, Lua, PHP, Elixir, and Haskell files; elsewhere a
+\fBspec/\fR directory usually holds specifications, which count as code.
 .SH EXIT STATUS
 .TP
 .B 0

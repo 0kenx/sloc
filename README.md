@@ -42,6 +42,11 @@ By default, the counter skips these lines:
   `*Tests.*`, `*IT.*`, `*ITCase.*`; plus Zig `test.zig` and `tests.zig`.
 - **Rust inline:** `#[cfg(test)] mod <ident> { … }` blocks (brace-tracked).
 - **Zig inline:** `test ... { … }` blocks (brace-tracked).
+- **`spec` markers** (`spec/`, `specs/`, `*_spec.*`, `*.spec.*`) count only
+  for languages whose test frameworks use them: Ruby, JS/TS, CoffeeScript,
+  Svelte/Vue, Crystal, Lua, PHP, Elixir, and Haskell. Elsewhere `spec/` usually
+  holds specifications (TLA+ models, TLC configs, API contracts), which count as
+  code.
 
 ## Build
 

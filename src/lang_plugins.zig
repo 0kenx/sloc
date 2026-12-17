@@ -244,6 +244,16 @@ const default_test_path_dirs = [_][]const u8{
 const default_test_prefixes = [_][]const u8{ "test_", "tests_" };
 const default_test_suffixes = [_][]const u8{ "_test", "_tests", "_spec" };
 const default_dotted_test_markers = [_][]const u8{ "test", "spec" };
+/// Languages whose test frameworks name tests "spec": RSpec, Jasmine/Mocha,
+/// Crystal, busted, phpspec/Kahlan, ESpec, Hspec. Elsewhere a `spec/` tree,
+/// `foo_spec` or `foo.spec` usually holds specifications (TLA+ models,
+/// OpenAPI or JSON Schema contracts), which are not tests.
+const spec_test_exts = [_][]const u8{
+    "rb",   "rake",      "cr",      "js",  "jsx", "mjs",    "cjs",
+    "ts",   "tsx",       "mts",     "cts", "vue", "svelte", "coffee",
+    "iced", "litcoffee", "liticed", "lua", "php", "ex",     "exs",
+    "hs",
+};
 const default_exact_test_basenames = [_][]const u8{"conftest.py"};
 const jvm_test_suffixes = [_][]const u8{ "Test", "Tests", "IT", "ITCase" };
 const zig_exact_test_basenames = [_][]const u8{ "test.zig", "tests.zig" };
@@ -446,6 +456,15 @@ const julia_plugin = compile(.{
     .block_comments = &julia_block_comments,
 });
 
+const tla_line_comment_prefixes = [_][]const u8{"\\*"};
+
+const tla_plugin = compile(.{
+    .name = "tla",
+    .line_comment_prefixes = &tla_line_comment_prefixes,
+    .block_comments = &ml_block_comments,
+    .complexity = disabled_complexity,
+});
+
 const ml_plugin = compile(.{
     .name = "ml",
     .line_comment_prefixes = &slash_prefixes,
@@ -603,6 +622,7 @@ pub fn resolve(ext: []const u8) ?*const Plugin {
     if (hasExt(&[_][]const u8{"zig"}, ext)) return &zig_plugin;
     if (hasExt(&[_][]const u8{"sql"}, ext)) return &sql_plugin;
     if (hasExt(&[_][]const u8{"lua"}, ext)) return &lua_plugin;
+    if (hasExt(&[_][]const u8{"tla"}, ext)) return &tla_plugin;
     if (hasExt(&[_][]const u8{"nix"}, ext)) return &nix_plugin;
     if (hasExt(&[_][]const u8{ "yml", "yaml" }, ext)) return &yaml_plugin;
     if (hasExt(&[_][]const u8{"tf"}, ext)) return &terraform_plugin;
@@ -645,9 +665,11 @@ pub fn isTestPath(path: []const u8, plugin: ?*const Plugin) bool {
     }
     if (n == 0) return false;
 
+    const spec_marks_tests = specMarksTests(parts_buf[n - 1]);
     if (n >= 2) {
         for (parts_buf[0 .. n - 1]) |comp| {
             for (default_test_path_dirs) |dir| {
+                if (!spec_marks_tests and isSpecMarker(dir)) continue;
                 if (asciiEqlIgnoreCase(comp, dir)) return true;
             }
         }
@@ -679,6 +701,7 @@ pub fn isTestPath(path: []const u8, plugin: ?*const Plugin) bool {
     }
 
     for (default_test_suffixes) |suffix| {
+        if (!spec_marks_tests and isSpecMarker(suffix)) continue;
         if (name.len > suffix.len and asciiEndsWithIgnoreCase(name, suffix)) return true;
     }
     if (plugin) |lang| {
@@ -690,6 +713,7 @@ pub fn isTestPath(path: []const u8, plugin: ?*const Plugin) bool {
     if (std.mem.lastIndexOfScalar(u8, name, '.')) |inner| {
         const marker = name[inner + 1 ..];
         for (default_dotted_test_markers) |candidate| {
+            if (!spec_marks_tests and isSpecMarker(candidate)) continue;
             if (asciiEqlIgnoreCase(marker, candidate)) return true;
         }
         if (plugin) |lang| {
@@ -700,6 +724,16 @@ pub fn isTestPath(path: []const u8, plugin: ?*const Plugin) bool {
     }
 
     return false;
+}
+
+fn specMarksTests(base: []const u8) bool {
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return false;
+    return hasExt(&spec_test_exts, base[dot + 1 ..]);
+}
+
+fn isSpecMarker(marker: []const u8) bool {
+    const word = std.mem.trimStart(u8, marker, "_");
+    return std.mem.eql(u8, word, "spec") or std.mem.eql(u8, word, "specs");
 }
 
 pub fn countFile(
@@ -1445,6 +1479,46 @@ test "Markdown counts nonblank lines as comments even inside test directories" {
 test "isTestPath - jvm suffix plugin" {
     try std.testing.expect(isTestPath("src/FooIT.scala", resolve("scala")));
     try std.testing.expect(!isTestPath("src/FooIT.py", resolve("py")));
+}
+
+test "isTestPath - spec marks tests only for spec-style test frameworks" {
+    const tla = resolve("tla");
+    try std.testing.expect(!isTestPath("spec/formal/Acceptance.tla", tla));
+    try std.testing.expect(!isTestPath("specs/Raft.tla", tla));
+    try std.testing.expect(!isTestPath("formal/Raft_spec.tla", tla));
+    try std.testing.expect(!isTestPath("formal/Raft.spec.tla", tla));
+    try std.testing.expect(isTestPath("tests/Raft.tla", tla));
+    try std.testing.expect(isTestPath("formal/Raft.test.tla", tla));
+    try std.testing.expect(!isTestPath("spec/formal/Raft.mutant.cfg", resolve("cfg")));
+    try std.testing.expect(!isTestPath("spec/contracts/api.yaml", resolve("yaml")));
+    try std.testing.expect(!isTestPath("api/openapi.spec.yaml", resolve("yaml")));
+    try std.testing.expect(!isTestPath("spec/kernel/LIFECYCLE.md", resolve("md")));
+    try std.testing.expect(!isTestPath("spec/proto/kernel.rs", resolve("rs")));
+    // Other test markers still apply to every language.
+    try std.testing.expect(isTestPath("spec/fixtures/user.json", resolve("json")));
+    try std.testing.expect(isTestPath("spec/formal/tests/Raft.cfg", resolve("cfg")));
+    // Spec-style frameworks keep the convention.
+    try std.testing.expect(isTestPath("spec/models/user_spec.rb", resolve("rb")));
+    try std.testing.expect(isTestPath("spec/support/helpers.rb", resolve("rb")));
+    try std.testing.expect(isTestPath("src/app.spec.ts", resolve("ts")));
+    try std.testing.expect(isTestPath("spec/parser_spec.lua", resolve("lua")));
+    try std.testing.expect(isTestPath("specs/Widget.SPEC.JS", resolve("js")));
+}
+
+test "countFile - TLA+ comments" {
+    const src =
+        \\---- MODULE Raft ----
+        \\EXTENDS Naturals \* trailing note
+        \\\* line comment
+        \\(* block
+        \\   comment *)
+        \\Init == x = 0
+        \\====
+    ;
+    const counts = countFile(src, false, resolve("tla"), .{});
+    try std.testing.expectEqual(@as(u64, 3), counts.comment_count);
+    try std.testing.expectEqual(@as(u64, 3), counts.code_count);
+    try std.testing.expectEqual(@as(u64, 0), counts.test_count);
 }
 
 test "isTestPath - zig exact test basenames" {
