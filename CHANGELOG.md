@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0 - 2026-12-17
+
+- Add file length reports: `--max-file-length` shows the longest file, `--files-over N` lists files over `N` counted lines, and `--[no-]length-tests` / `--[no-]length-comments` choose which lines count toward length.
+- Add `--p99-complexity` for the 99th percentile of per-file CX/FN, and `--complexity-lang` to filter `--top-complexity` by language or extension.
+- Count `spec/`, `*_spec.*`, and `*.spec.*` as tests only for languages whose test frameworks use them (Ruby, JS/TS, CoffeeScript, Svelte/Vue, Crystal, Lua, PHP, Elixir, Haskell). TLA+ models, TLC configs, and API contracts under `spec/` now count as code.
+- Count TLA+ `\*` and `(* … *)` comments as comments.
+
 ## 1.3.0 - 2026-12-09
 
 - Count lines several times faster: classify files 64 bytes at a time, search for comment delimiters once per file, and scan complexity keywords in a single pass.
