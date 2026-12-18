@@ -89,7 +89,7 @@ sloc [-a ext1,ext2] [-e ext1,ext2] [-o ext1,ext2] [-d] [-s] [-n] [-c] [-b] [-p] 
      [--line-authors] [--churn] [--complexity] [--p99-complexity]
      [--top-complexity[=N]] [--complexity-lang LANG[,LANG...]]
      [--top-lines[=N]] [--max-file-length] [--files-over N]
-     [--no-length-tests] [--no-length-comments] [-v|-V] [-h]
+     [--no-length-tests] [--no-length-comments] [--no-type-groups] [-v|-V] [-h]
 
   -a, --add ext1,ext2     Include additional file extensions
   -e, --exclude ext1,ext2 Exclude specified file extensions
@@ -111,6 +111,7 @@ sloc [-a ext1,ext2] [-e ext1,ext2] [-o ext1,ext2] [-d] [-s] [-n] [-c] [-b] [-p] 
       --files-over N      List files with more than N counted lines
       --[no-]length-tests     Include test lines in file length reports (default: on)
       --[no-]length-comments  Include counted comments in file length reports (default: on)
+      --[no-]type-groups  Group the file-type summary by language or field (default: on)
   -v, -V, --version       Show version
   -h, --help              Show help
 ```
@@ -175,6 +176,43 @@ Test lines include both test files and detected inline test blocks.
 sloc -s --max-file-length --files-over 500 --no-length-tests --no-length-comments
 ```
 
+### Summary groups
+
+The file-type summary groups file types by language or by field. Each group
+row shows the group's subtotal, and its file types are listed below it. A
+group with only one file type is shown as a single row, such as `rust .rs`.
+Single-type rows come first, then the groups with several file types. Each
+block is alphabetical with `other` last, or sorted by size with `-d`.
+All bars use the same scale, so the bars of a group's file types add up to
+the group's bar.
+
+| Group | Extensions |
+| --- | --- |
+| `web` | JS/TS, Vue, Svelte, Astro, CSS and preprocessors, HTML, SVG, templates (Handlebars, Mustache, Pug), CoffeeScript, LiveScript, PHP |
+| `python` | `py pyi pyw pyx ipynb`, Ren'Py |
+| `rust`, `go`, `zig` | `rs`, `go`, `zig` |
+| `c/c++` | C, C++, Objective-C |
+| `jvm` | Java, Kotlin, Scala, Groovy, Gradle |
+| `dotnet` | C#, F#, VB.NET |
+| `mobile` | Swift, Dart |
+| `functional` | Haskell, Futhark, OCaml, Clojure, Hy, Racket, Erlang, Elixir, Elm |
+| `formal` | TLA+, Lean, Agda, and TLC `.cfg` files |
+| `contracts` | Solidity, Move, Motoko |
+| `scripting` | shells, Lua, Perl, Ruby, Crystal, Nim |
+| `scientific` | R, Julia, Fortran |
+| `hardware` | Verilog, SystemVerilog, VHDL |
+| `systems` | assembly |
+| `build` | CMake, Make, Bazel, Nix, Terraform |
+| `data` | JSON, YAML, TOML, XML, protobuf, GraphQL, SQL, PRQL, `cfg`, INI, CSV |
+| `docs` | Markdown, TeX, POD, reStructuredText, AsciiDoc, text |
+| `other` | everything else, including `--add` extensions |
+
+A `.cfg` file in the same directory as a `.tla` file is a TLC model config and
+is grouped under `formal`. Any other `.cfg` file is grouped under `data`, so
+`.cfg` can appear in both groups. Churn is recorded per extension. It goes to
+the extension's largest row. Use `--no-type-groups` for the flat
+list of file types.
+
 ### Default extensions
 
 `c cpp h hpp cmake mk bzl py ipynb js jsx ts svelte css htm html htmx xhtml go
@@ -185,7 +223,7 @@ handlebars hx hy jade jl kt kts tex ly ls mjs mochi monkey mustache nim nims m
 mm ml mli pl pm php prql pug r rkt rpy rb scala nut svg swift tsx vb xml yaml
 vhd vhdl v vh sv svh lagda bs csx liticed stylus escript xrl yrl fsscript gvy
 gy gsh lhs cjs ily lyi mll mly t pod phtml php3 php4 php5 phps pyi pyw rktd
-rktl rpym rpymc sc bas cls frm shtml app.src tla cfg md`
+rktl rpym rpymc sc bas cls frm shtml app.src tla cfg md lean`
 
 Extension matching is case-insensitive and supports multi-dot suffixes such as
 `.app.src`.
@@ -194,20 +232,27 @@ Extension matching is case-insensitive and supports multi-dot suffixes such as
 
 ```
 $ sloc
-Included extensions: c, cpp, h, hpp, ...
- code   test  comment  path
-    4      5        3  .
-    4      3        2  ├──src/
-    2      0        1  │   ├──app.py
-    2      3        1  │   ├──lib.rs
-    0      2        1  ├──tests/
-    0      2        1  │   ├──test_app.py
+CODE  TEST  COMMENT  PATH
+─────────────────────────────────────────────────────
+   9     6        5  .
+   5     3        2  ├── src/
+   2     0        1  │   ├── app.py
+   3     3        1  │   └── lib.rs
+   0     3        1  ├── tests/
+   0     3        1  │   └── test_app.py
+   4     0        2  └── web/
+   2     0        1      ├── app.css
+   2     0        1      └── app.ts
 
-Summary by file type:
-     2       2        2  .py
-     2       3        1  .rs
-
-     4       5        3  TOTAL (code / test / comment)
+CODE  TEST  COMMENT  TYPE
+────────────────────────────────────────────────────
+   2     3        2  python .py ████████████████████
+   3     3        1  rust .rs   ████████████████████
+   4     0        2  web        █████████████████▏
+   2     0        1    .css     ████████▌
+   2     0        1    .ts      ████████▌
+───────────────────
+   9     6        5  TOTAL
 ```
 
 ## Tests

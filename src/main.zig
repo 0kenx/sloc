@@ -22,7 +22,7 @@ const default_exts = [_][]const u8{
     "lhs",     "cjs",        "ily",   "lyi",  "mll",      "mly",    "t",        "pod",
     "phtml",   "php3",       "php4",  "php5", "phps",     "pyi",    "pyw",      "rktd",
     "rktl",    "rpym",       "rpymc", "sc",   "bas",      "cls",    "frm",      "shtml",
-    "app.src", "tla",        "cfg",   "md",
+    "app.src", "tla",        "cfg",   "md",   "lean",
 };
 
 const FileCount = struct {
@@ -65,6 +65,7 @@ const Options = struct {
     files_over: ?u64 = null,
     length_tests: bool = true,
     length_comments: bool = true,
+    type_groups: bool = true,
     version: bool = false,
     help: bool = false,
 };
@@ -125,6 +126,8 @@ fn parseArgs(allocator: std.mem.Allocator, argv: []const []const u8, invalid_arg
             opts.length_tests = v;
         } else if (takeToggleFlag(a, "--length-comments", "--no-length-comments")) |v| {
             opts.length_comments = v;
+        } else if (takeToggleFlag(a, "--type-groups", "--no-type-groups")) |v| {
+            opts.type_groups = v;
         } else if (std.mem.eql(u8, a, "--version")) {
             opts.version = true;
         } else if (try takeValueArg(argv, &i, a, "-a", "--add")) |v| {
@@ -231,7 +234,7 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\            [--line-authors] [--churn] [--complexity]
         \\            [--top-complexity[=N]] [--complexity-lang LANG[,LANG...]] [--p99-complexity]
         \\            [--top-lines[=N]] [--max-file-length] [--files-over N]
-        \\            [--no-length-tests] [--no-length-comments] [-v|-V] [-h]
+        \\            [--no-length-tests] [--no-length-comments] [--no-type-groups] [-v|-V] [-h]
         \\Count code, test, and comment lines by default. Blank lines and symbol-only
         \\lines are excluded unless enabled.
         \\
@@ -256,6 +259,7 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\      --files-over N      List files with more than N counted lines
         \\      --[no-]length-tests     Include test lines in file length reports (default: on)
         \\      --[no-]length-comments  Include counted comments in file length reports (default: on)
+        \\      --[no-]type-groups  Group the file-type summary by language or field (default: on)
         \\      --split-tests       Show separate code and test columns (default: on)
         \\      --comments          Show comment-line counts (default: on)
         \\      --no-blanks         Exclude blank lines from counts and output
@@ -1106,6 +1110,8 @@ fn printTree(
 
 const ExtRow = struct {
     ext: []const u8,
+    /// Summary group; empty when the summary is not grouped.
+    family: []const u8 = "",
     code: u64,
     test_c: u64,
     comment_c: u64,
@@ -1131,41 +1137,121 @@ const ExtRow = struct {
     fn complexityTenths(self: ExtRow) ?u64 {
         return complexityTenthsFor(self.decisions, self.functions);
     }
+
+    fn add(self: *ExtRow, other: ExtRow) void {
+        self.code += other.code;
+        self.test_c += other.test_c;
+        self.comment_c += other.comment_c;
+        self.blank_c += other.blank_c;
+        self.decisions += other.decisions;
+        self.functions += other.functions;
+        self.added += other.added;
+        self.deleted += other.deleted;
+    }
 };
 
-fn churnForExt(rows: []const ChurnRow, ext: []const u8) ChurnRow {
-    for (rows) |row| {
-        if (std.mem.eql(u8, row.ext, ext)) return row;
+const RowKey = struct {
+    ext: []const u8,
+    family: []const u8,
+};
+
+const RowKeyContext = struct {
+    pub fn hash(_: RowKeyContext, key: RowKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(key.ext);
+        h.update(&.{0});
+        h.update(key.family);
+        return h.final();
     }
-    return .{ .ext = ext };
+
+    pub fn eql(_: RowKeyContext, a: RowKey, b: RowKey) bool {
+        return std.mem.eql(u8, a.ext, b.ext) and std.mem.eql(u8, a.family, b.family);
+    }
+};
+
+/// Returns each file's summary family. Mostly by extension, but an
+/// extension with a sibling rule (a TLC `.cfg` beside its `.tla` model)
+/// moves to the rule's family when its directory holds a sibling file.
+fn fileFamilies(allocator: std.mem.Allocator, files: []const FileCount) ![]const []const u8 {
+    const rules = lang_plugins.sibling_families;
+    var dir_sets: [rules.len]std.StringHashMap(void) = undefined;
+    for (&dir_sets, rules) |*set, rule| {
+        set.* = .init(allocator);
+        for (files) |f| {
+            if (asciiEqlIgnoreCase(f.ext, rule.sibling_ext)) try set.put(pathDirname(f.path), {});
+        }
+    }
+    var by_ext = std.StringHashMap([]const u8).init(allocator);
+    const out = try allocator.alloc([]const u8, files.len);
+    for (files, out) |f, *fam| {
+        const cached = try by_ext.getOrPut(f.ext);
+        if (!cached.found_existing) cached.value_ptr.* = lang_plugins.family(f.ext);
+        fam.* = cached.value_ptr.*;
+        for (dir_sets, rules) |set, rule| {
+            if (asciiEqlIgnoreCase(f.ext, rule.ext) and set.contains(pathDirname(f.path))) {
+                fam.* = rule.family;
+                break;
+            }
+        }
+    }
+    return out;
 }
 
-fn summaryExtensions(
+/// One row per file type, or per (file type, family) when `file_families`
+/// is given, so an extension split between families gets a row in each.
+/// Churn is per extension: it goes to the extension's largest row, or to a
+/// row of its own when no current file has that extension.
+fn buildTypeRows(
     allocator: std.mem.Allocator,
     files: []const FileCount,
+    file_families: ?[]const []const u8,
     churn_rows: []const ChurnRow,
-) !std.ArrayList([]const u8) {
-    var list: std.ArrayList([]const u8) = .empty;
-    var seen = std.StringHashMap(void).init(allocator);
+    with_p99: bool,
+) ![]ExtRow {
+    var rows: std.ArrayList(ExtRow) = .empty;
+    var scores: std.ArrayList(std.ArrayList(u64)) = .empty;
+    var index = std.HashMap(RowKey, usize, RowKeyContext, std.hash_map.default_max_load_percentage).init(allocator);
 
-    for (files) |f| {
-        if (seen.contains(f.ext)) continue;
-        try seen.put(f.ext, {});
-        try list.append(allocator, f.ext);
-    }
-
-    for (churn_rows) |row| {
-        if (seen.contains(row.ext)) continue;
-        try seen.put(row.ext, {});
-        try list.append(allocator, row.ext);
-    }
-
-    std.mem.sort([]const u8, list.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
+    for (files, 0..) |f, i| {
+        const fam = if (file_families) |list| list[i] else "";
+        const slot = try index.getOrPut(.{ .ext = f.ext, .family = fam });
+        if (!slot.found_existing) {
+            slot.value_ptr.* = rows.items.len;
+            try rows.append(allocator, .{ .ext = f.ext, .family = fam, .code = 0, .test_c = 0, .comment_c = 0, .blank_c = 0 });
+            try scores.append(allocator, .empty);
         }
-    }.lt);
-    return list;
+        const row = &rows.items[slot.value_ptr.*];
+        row.code += f.code_count;
+        row.test_c += f.test_count;
+        row.comment_c += f.comment_count;
+        row.blank_c += f.blank_count;
+        if (f.functions > 0) {
+            row.decisions += f.decisions;
+            row.functions += f.functions;
+            if (with_p99) try scores.items[slot.value_ptr.*].append(allocator, f.complexityTenths().?);
+        }
+    }
+
+    for (churn_rows) |churn| {
+        var best: ?usize = null;
+        for (rows.items, 0..) |r, i| {
+            if (!std.mem.eql(u8, r.ext, churn.ext)) continue;
+            if (best == null or r.total() > rows.items[best.?].total()) best = i;
+        }
+        const i = best orelse new: {
+            const fam = if (file_families != null) lang_plugins.family(churn.ext) else "";
+            try rows.append(allocator, .{ .ext = churn.ext, .family = fam, .code = 0, .test_c = 0, .comment_c = 0, .blank_c = 0 });
+            try scores.append(allocator, .empty);
+            break :new rows.items.len - 1;
+        };
+        rows.items[i].added += churn.added;
+        rows.items[i].deleted += churn.deleted;
+    }
+
+    if (with_p99) {
+        for (rows.items, scores.items) |*r, list| r.p99_complexity = p99Complexity(list.items);
+    }
+    return rows.items;
 }
 
 fn p99Complexity(scores: []u64) ?u64 {
@@ -1189,6 +1275,7 @@ fn printExtensionTable(
     opts: RenderOptions,
     show_complexity: bool,
     show_p99_complexity: bool,
+    group_types: bool,
     color: Color,
 ) !void {
     const empty_author_rows = [_]AuthorRow{};
@@ -1196,50 +1283,12 @@ fn printExtensionTable(
     const show_author_bars = author_rows_opt != null;
     const empty_churn_rows = [_]ChurnRow{};
     const churn_rows = churn_rows_opt orelse empty_churn_rows[0..];
-    const show_churn = churn_rows_opt != null;
 
-    const exts = try summaryExtensions(allocator, files, churn_rows);
-    const rows = try allocator.alloc(ExtRow, exts.items.len);
-    const scores = if (show_p99_complexity) try allocator.alloc(u64, files.len) else null;
-    for (exts.items, 0..) |e, i| {
-        var ec: u64 = 0;
-        var et: u64 = 0;
-        var em: u64 = 0;
-        var eb: u64 = 0;
-        var ed: u64 = 0;
-        var ef: u64 = 0;
-        var sample_count: usize = 0;
-        for (files) |f| {
-            if (!asciiEqlIgnoreCase(f.ext, e)) continue;
-            ec += f.code_count;
-            et += f.test_count;
-            em += f.comment_count;
-            eb += f.blank_count;
-            if (f.functions > 0) {
-                ed += f.decisions;
-                ef += f.functions;
-                if (scores) |scratch| {
-                    scratch[sample_count] = f.complexityTenths().?;
-                    sample_count += 1;
-                }
-            }
-        }
-        const churn = churnForExt(churn_rows, e);
-        rows[i] = .{
-            .ext = e,
-            .code = ec,
-            .test_c = et,
-            .comment_c = em,
-            .blank_c = eb,
-            .decisions = ed,
-            .functions = ef,
-            .p99_complexity = if (scores) |scratch| p99Complexity(scratch[0..sample_count]) else null,
-            .added = churn.added,
-            .deleted = churn.deleted,
-        };
-    }
+    const file_families = if (group_types) try fileFamilies(allocator, files) else null;
+    const rows = try buildTypeRows(allocator, files, file_families, churn_rows, show_p99_complexity);
 
-    const total_p99 = if (scores) |scratch| total: {
+    const total_p99 = if (show_p99_complexity) total: {
+        const scratch = try allocator.alloc(u64, files.len);
         var sample_count: usize = 0;
         for (files) |f| {
             const score = f.complexityTenths() orelse continue;
@@ -1249,6 +1298,276 @@ fn printExtensionTable(
         break :total p99Complexity(scratch[0..sample_count]);
     } else null;
 
+    sortExtRows(rows, descending);
+    const groups: []const ExtRow = if (file_families) |fams|
+        try familyRows(allocator, files, fams, rows, show_p99_complexity, descending)
+    else
+        &.{};
+    const indent: usize = if (group_types) 2 else 0;
+
+    const total_counts = makeDisplayCount(total_code, total_test, total_comment, total_blank, opts);
+    var widths = ColumnWidths{
+        .primary = @max(commaWidth(total_counts.primary), primaryLabel(opts).len),
+        .test_w = @max(commaWidth(total_counts.test_c), 4),
+        .comment = @max(commaWidth(total_counts.comment), 7),
+        .blank = @max(commaWidth(total_counts.blank), 5),
+    };
+    var max_label: usize = 4; // "TYPE"
+    var total_row = ExtRow{
+        .ext = "TOTAL",
+        .code = total_code,
+        .test_c = total_test,
+        .comment_c = total_comment,
+        .blank_c = total_blank,
+        .p99_complexity = total_p99,
+    };
+    for (churn_rows) |row| {
+        total_row.added += row.added;
+        total_row.deleted += row.deleted;
+    }
+    for (rows) |r| {
+        total_row.decisions += r.decisions;
+        total_row.functions += r.functions;
+        max_label = @max(max_label, indent + r.ext.len + 1); // +1 for leading '.'
+    }
+    for (groups) |g| max_label = @max(max_label, g.ext.len);
+    for (rows) |r| {
+        if (group_types and familyMemberCount(rows, r.family) == 1) {
+            max_label = @max(max_label, r.family.len + 2 + r.ext.len);
+        }
+    }
+
+    var layout = SummaryLayout{
+        .widths = widths,
+        .opts = opts,
+        .color = color,
+        .show_complexity = show_complexity,
+        .show_p99_complexity = show_p99_complexity,
+        .show_churn = churn_rows_opt != null,
+        .added_width = @max(commaWidth(total_row.added), 5),
+        .deleted_width = @max(commaWidth(total_row.deleted), 7),
+        .net_width = @max(commaWidthI128(total_row.net()), 3),
+        .churn_width = @max(percentCellWidth(total_row.deleted, total_row.added), 5),
+        .complexity_width = @max(@as(usize, 5), complexityCellWidth(total_row.complexityTenths())),
+        .p99_width = @max(SummaryLayout.p99_label.len, complexityCellWidth(total_p99)),
+    };
+    for ([_][]const ExtRow{ rows, groups }) |list| {
+        for (list) |r| {
+            const counts = makeDisplayCount(r.code, r.test_c, r.comment_c, r.blank_c, opts);
+            widths.primary = @max(widths.primary, commaWidth(counts.primary));
+            widths.test_w = @max(widths.test_w, commaWidth(counts.test_c));
+            widths.comment = @max(widths.comment, commaWidth(counts.comment));
+            widths.blank = @max(widths.blank, commaWidth(counts.blank));
+            layout.added_width = @max(layout.added_width, commaWidth(r.added));
+            layout.deleted_width = @max(layout.deleted_width, commaWidth(r.deleted));
+            layout.net_width = @max(layout.net_width, commaWidthI128(r.net()));
+            layout.churn_width = @max(layout.churn_width, percentCellWidth(r.deleted, r.added));
+            layout.complexity_width = @max(layout.complexity_width, complexityCellWidth(r.complexityTenths()));
+            layout.p99_width = @max(layout.p99_width, complexityCellWidth(r.p99_complexity));
+        }
+    }
+    layout.widths = widths;
+    const bar_width: usize = 20;
+
+    // Bars share one scale. With groups it is the largest group, so the bars
+    // of a group's file types add up to the group's own bar.
+    var max_total: u64 = 0;
+    for (if (groups.len > 0) groups else rows) |r| {
+        const counts = makeDisplayCount(r.code, r.test_c, r.comment_c, r.blank_c, opts);
+        max_total = @max(max_total, counts.total());
+    }
+
+    // Header row
+    try writeVisibleHeaders(w, widths, opts, color);
+    if (show_complexity) {
+        try w.writeAll("  ");
+        try writeRightHeader(w, "CX/FN", layout.complexity_width, color);
+    }
+    if (show_p99_complexity) {
+        try w.writeAll("  ");
+        try writeRightHeader(w, SummaryLayout.p99_label, layout.p99_width, color);
+    }
+    if (layout.show_churn) {
+        try w.writeAll("  ");
+        try writeRightHeader(w, "ADDED", layout.added_width, color);
+        try w.writeAll("  ");
+        try writeRightHeader(w, "DELETED", layout.deleted_width, color);
+        try w.writeAll("  ");
+        try writeRightHeader(w, "NET", layout.net_width, color);
+        try w.writeAll("  ");
+        try writeRightHeader(w, "CHURN", layout.churn_width, color);
+    }
+    try w.writeAll("  ");
+    try writeLeftHeader(w, "TYPE", color);
+    if (show_author_bars) {
+        if (max_label > 4) try padSpaces(w, max_label - 4);
+        try w.writeAll("  ");
+        try writeLeftHeader(w, "AUTHORS", color);
+    }
+    try w.writeByte('\n');
+
+    const cells_width = layout.cellsWidth();
+    const header_rule_width = cells_width + 2 + max_label + 1 + bar_width +
+        if (show_author_bars) @as(usize, 24) else @as(usize, 0);
+    try writeRule(w, header_rule_width, color);
+
+    const type_row = TypeRowStyle{
+        .indent = indent,
+        .max_label = max_label,
+        .max_total = max_total,
+        .bar_width = bar_width,
+        .author_rows = if (show_author_bars) author_rows else null,
+    };
+    if (groups.len == 0) {
+        for (rows) |r| try type_row.write(w, layout, r, null);
+    } else {
+        for (groups) |g| {
+            const members = familyMemberCount(rows, g.ext);
+            if (members == 1) {
+                // A group of one file type is a single row: "zig .zig".
+                for (rows) |r| {
+                    if (std.mem.eql(u8, r.family, g.ext)) try type_row.write(w, layout, r, g.ext);
+                }
+                continue;
+            }
+            try layout.writeCells(w, g, true);
+            try w.writeAll("  ");
+            try w.writeAll(g.ext);
+            try w.writeAll(color.reset);
+            if (max_label > g.ext.len) try padSpaces(w, max_label - g.ext.len);
+            try w.writeByte(' ');
+            try writeBar(w, g.total(), max_total, bar_width, color);
+            try w.writeByte('\n');
+            for (rows) |r| {
+                if (!std.mem.eql(u8, r.family, g.ext)) continue;
+                try type_row.write(w, layout, r, null);
+            }
+        }
+    }
+
+    try writeRule(w, cells_width, color);
+    try layout.writeCells(w, total_row, true);
+    try w.writeAll("  TOTAL");
+    try w.writeAll(color.reset);
+    try w.writeByte('\n');
+}
+
+const SummaryLayout = struct {
+    const p99_label = "P99 CX/FN";
+
+    widths: ColumnWidths,
+    opts: RenderOptions,
+    color: Color,
+    show_complexity: bool,
+    show_p99_complexity: bool,
+    show_churn: bool,
+    complexity_width: usize,
+    p99_width: usize,
+    added_width: usize,
+    deleted_width: usize,
+    net_width: usize,
+    churn_width: usize,
+
+    fn cellsWidth(self: SummaryLayout) usize {
+        var width = visibleColumnWidth(self.widths, self.opts);
+        if (self.show_complexity) width += 2 + self.complexity_width;
+        if (self.show_p99_complexity) width += 2 + self.p99_width;
+        if (self.show_churn) width += 2 + self.added_width + 2 + self.deleted_width + 2 + self.net_width + 2 + self.churn_width;
+        return width;
+    }
+
+    /// Writes the numeric columns. An emphasized row (a group subtotal or
+    /// the total) is bold and uncolored, and the caller ends the bold.
+    fn writeCells(self: SummaryLayout, w: *std.Io.Writer, r: ExtRow, emphasize: bool) !void {
+        const color = self.color;
+        const counts = makeDisplayCount(r.code, r.test_c, r.comment_c, r.blank_c, self.opts);
+        if (emphasize) {
+            try w.writeAll(color.bold);
+            try writeVisiblePlainNums(w, counts, self.widths, self.opts);
+        } else {
+            try writeVisibleNums(w, counts, self.widths, self.opts, color);
+        }
+        if (self.show_complexity) {
+            try w.writeAll("  ");
+            try writeComplexityCell(w, r.complexityTenths(), self.complexity_width);
+        }
+        if (self.show_p99_complexity) {
+            try w.writeAll("  ");
+            try writeComplexityCell(w, r.p99_complexity, self.p99_width);
+        }
+        if (!self.show_churn) return;
+        try w.writeAll("  ");
+        if (emphasize) {
+            try writePlainPadded(w, r.added, self.added_width);
+            try w.writeAll("  ");
+            try writePlainPadded(w, r.deleted, self.deleted_width);
+            try w.writeAll("  ");
+            if (self.net_width > commaWidthI128(r.net())) try padSpaces(w, self.net_width - commaWidthI128(r.net()));
+            try writeCommaI128(w, r.net());
+        } else {
+            try writeCodeNum(w, r.added, self.added_width, color);
+            try w.writeAll("  ");
+            try writeCommentNum(w, r.deleted, self.deleted_width, color);
+            try w.writeAll("  ");
+            try writeNetNum(w, r.net(), self.net_width, color);
+        }
+        try w.writeAll("  ");
+        try writePercentCell(w, r.deleted, r.added, self.churn_width);
+    }
+};
+
+const TypeRowStyle = struct {
+    indent: usize,
+    max_label: usize,
+    max_total: u64,
+    bar_width: usize,
+    author_rows: ?[]const AuthorRow,
+
+    /// Writes a file-type row, indented under its group, or with `group`
+    /// set, as the single row of a group that has no other types. Its
+    /// numbers keep their colors; only the group name is bold.
+    fn write(self: TypeRowStyle, w: *std.Io.Writer, layout: SummaryLayout, r: ExtRow, group: ?[]const u8) !void {
+        const color = layout.color;
+        try layout.writeCells(w, r, false);
+        try w.writeAll("  ");
+        var written = r.ext.len + 1;
+        if (group) |name| {
+            try w.writeAll(color.bold);
+            try w.writeAll(name);
+            try w.writeAll(color.reset);
+            try w.writeByte(' ');
+            written += name.len + 1;
+        } else {
+            try padSpaces(w, self.indent);
+            written += self.indent;
+        }
+        try w.writeAll(color.dim);
+        try w.writeByte('.');
+        try w.writeAll(color.reset);
+        try w.writeAll(r.ext);
+        if (self.max_label > written) try padSpaces(w, self.max_label - written);
+        try w.writeByte(' ');
+        if (self.author_rows) |author_rows| {
+            const total = makeDisplayCount(r.code, r.test_c, r.comment_c, r.blank_c, layout.opts).total();
+            try writeAuthorBar(w, author_rows, r.ext, total, self.max_total, self.bar_width, color);
+            try w.writeAll("  ");
+            try writeAuthorLegend(w, author_rows, r.ext, total, color);
+        } else {
+            try writeBar(w, r.total(), self.max_total, self.bar_width, color);
+        }
+        try w.writeByte('\n');
+    }
+};
+
+fn familyMemberCount(rows: []const ExtRow, family: []const u8) usize {
+    var n: usize = 0;
+    for (rows) |r| {
+        if (std.mem.eql(u8, r.family, family)) n += 1;
+    }
+    return n;
+}
+
+fn sortExtRows(rows: []ExtRow, descending: bool) void {
     if (descending) {
         std.mem.sort(ExtRow, rows, {}, struct {
             fn lt(_: void, a: ExtRow, b: ExtRow) bool {
@@ -1264,161 +1583,66 @@ fn printExtensionTable(
             }
         }.lt);
     }
+}
 
-    const total_counts = makeDisplayCount(total_code, total_test, total_comment, total_blank, opts);
-    var widths = ColumnWidths{
-        .primary = @max(commaWidth(total_counts.primary), primaryLabel(opts).len),
-        .test_w = @max(commaWidth(total_counts.test_c), 4),
-        .comment = @max(commaWidth(total_counts.comment), 7),
-        .blank = @max(commaWidth(total_counts.blank), 5),
-    };
-    var max_ext: usize = 4; // "TYPE"
-    var total_added: u64 = 0;
-    var total_deleted: u64 = 0;
-    for (churn_rows) |row| {
-        total_added += row.added;
-        total_deleted += row.deleted;
-    }
-    const total_net = @as(i128, @intCast(total_added)) - @as(i128, @intCast(total_deleted));
-    var added_width: usize = @max(commaWidth(total_added), 5);
-    var deleted_width: usize = @max(commaWidth(total_deleted), 7);
-    var net_width: usize = @max(commaWidthI128(total_net), 3);
-    var churn_width: usize = @max(percentCellWidth(total_deleted, total_added), 5);
-    var total_decisions: u64 = 0;
-    var total_functions: u64 = 0;
+/// Sums file-type rows into one row per language family, in display order:
+/// groups of one file type first, then the rest; within each block
+/// alphabetical with "other" last, or by size when `descending`.
+fn familyRows(
+    allocator: std.mem.Allocator,
+    files: []const FileCount,
+    file_families: []const []const u8,
+    rows: []const ExtRow,
+    with_p99: bool,
+    descending: bool,
+) ![]ExtRow {
+    var groups: std.ArrayList(ExtRow) = .empty;
     for (rows) |r| {
-        const counts = makeDisplayCount(r.code, r.test_c, r.comment_c, r.blank_c, opts);
-        widths.primary = @max(widths.primary, commaWidth(counts.primary));
-        widths.test_w = @max(widths.test_w, commaWidth(counts.test_c));
-        widths.comment = @max(widths.comment, commaWidth(counts.comment));
-        widths.blank = @max(widths.blank, commaWidth(counts.blank));
-        added_width = @max(added_width, commaWidth(r.added));
-        deleted_width = @max(deleted_width, commaWidth(r.deleted));
-        net_width = @max(net_width, commaWidthI128(r.net()));
-        churn_width = @max(churn_width, percentCellWidth(r.deleted, r.added));
-        max_ext = @max(max_ext, r.ext.len + 1); // +1 for leading '.'
-        total_decisions += r.decisions;
-        total_functions += r.functions;
-    }
-    var complexity_width: usize = @max(@as(usize, 5), complexityCellWidth(complexityTenthsFor(total_decisions, total_functions)));
-    const p99_label = "P99 CX/FN";
-    var p99_width = @max(p99_label.len, complexityCellWidth(total_p99));
-    for (rows) |r| {
-        complexity_width = @max(complexity_width, complexityCellWidth(r.complexityTenths()));
-        p99_width = @max(p99_width, complexityCellWidth(r.p99_complexity));
-    }
-    const bar_width: usize = 20;
-
-    var max_total: u64 = 0;
-    for (rows) |r| {
-        const counts = makeDisplayCount(r.code, r.test_c, r.comment_c, r.blank_c, opts);
-        max_total = @max(max_total, counts.total());
-    }
-
-    // Header row
-    try writeVisibleHeaders(w, widths, opts, color);
-    if (show_complexity) {
-        try w.writeAll("  ");
-        try writeRightHeader(w, "CX/FN", complexity_width, color);
-    }
-    if (show_p99_complexity) {
-        try w.writeAll("  ");
-        try writeRightHeader(w, p99_label, p99_width, color);
-    }
-    if (show_churn) {
-        try w.writeAll("  ");
-        try writeRightHeader(w, "ADDED", added_width, color);
-        try w.writeAll("  ");
-        try writeRightHeader(w, "DELETED", deleted_width, color);
-        try w.writeAll("  ");
-        try writeRightHeader(w, "NET", net_width, color);
-        try w.writeAll("  ");
-        try writeRightHeader(w, "CHURN", churn_width, color);
-    }
-    try w.writeAll("  ");
-    try writeLeftHeader(w, "TYPE", color);
-    if (show_author_bars) {
-        if (max_ext > 4) try padSpaces(w, max_ext - 4);
-        try w.writeAll("  ");
-        try writeLeftHeader(w, "AUTHORS", color);
-    }
-    try w.writeByte('\n');
-
-    const churn_rule_width = if (show_churn)
-        @as(usize, 2) + added_width + 2 + deleted_width + 2 + net_width + 2 + churn_width
-    else
-        @as(usize, 0);
-    const complexity_rule_width = (if (show_complexity) 2 + complexity_width else 0) +
-        (if (show_p99_complexity) 2 + p99_width else 0);
-    const header_rule_width = visibleColumnWidth(widths, opts) + complexity_rule_width + churn_rule_width + 2 + max_ext + 1 + bar_width +
-        if (show_author_bars) @as(usize, 24) else @as(usize, 0);
-    try writeRule(w, header_rule_width, color);
-
-    for (rows) |r| {
-        const counts = makeDisplayCount(r.code, r.test_c, r.comment_c, r.blank_c, opts);
-        try writeVisibleNums(w, counts, widths, opts, color);
-        if (show_complexity) {
-            try w.writeAll("  ");
-            try writeComplexityCell(w, r.complexityTenths(), complexity_width);
-        }
-        if (show_p99_complexity) {
-            try w.writeAll("  ");
-            try writeComplexityCell(w, r.p99_complexity, p99_width);
-        }
-        if (show_churn) {
-            try w.writeAll("  ");
-            try writeCodeNum(w, r.added, added_width, color);
-            try w.writeAll("  ");
-            try writeCommentNum(w, r.deleted, deleted_width, color);
-            try w.writeAll("  ");
-            try writeNetNum(w, r.net(), net_width, color);
-            try w.writeAll("  ");
-            try writePercentCell(w, r.deleted, r.added, churn_width);
-        }
-        try w.writeAll("  ");
-        try w.writeAll(color.dim);
-        try w.writeByte('.');
-        try w.writeAll(color.reset);
-        try w.writeAll(r.ext);
-        const written = r.ext.len + 1;
-        if (max_ext > written) try padSpaces(w, max_ext - written);
-        try w.writeByte(' ');
-        if (show_author_bars) {
-            try writeAuthorBar(w, author_rows, r.ext, counts.total(), max_total, bar_width, color);
-            try w.writeAll("  ");
-            try writeAuthorLegend(w, author_rows, r.ext, counts.total(), color);
+        const name = r.family;
+        for (groups.items) |*g| {
+            if (std.mem.eql(u8, g.ext, name)) break g.add(r);
         } else {
-            try writeBar(w, r.total(), max_total, bar_width, color);
+            var g = ExtRow{ .ext = name, .code = 0, .test_c = 0, .comment_c = 0, .blank_c = 0 };
+            g.add(r);
+            try groups.append(allocator, g);
         }
-        try w.writeByte('\n');
     }
 
-    try writeRule(w, visibleColumnWidth(widths, opts) + complexity_rule_width + churn_rule_width, color);
+    if (with_p99) {
+        const scores = try allocator.alloc(std.ArrayList(u64), groups.items.len);
+        @memset(scores, .empty);
+        for (files, file_families) |f, name| {
+            const score = f.complexityTenths() orelse continue;
+            for (groups.items, scores) |g, *list| {
+                if (std.mem.eql(u8, g.ext, name)) break try list.append(allocator, score);
+            }
+        }
+        for (groups.items, scores) |*g, list| g.p99_complexity = p99Complexity(list.items);
+    }
 
-    try w.writeAll(color.bold);
-    try writeVisiblePlainNums(w, total_counts, widths, opts);
-    if (show_complexity) {
-        try w.writeAll("  ");
-        try writeComplexityCell(w, complexityTenthsFor(total_decisions, total_functions), complexity_width);
-    }
-    if (show_p99_complexity) {
-        try w.writeAll("  ");
-        try writeComplexityCell(w, total_p99, p99_width);
-    }
-    if (show_churn) {
-        try w.writeAll("  ");
-        try writePlainPadded(w, total_added, added_width);
-        try w.writeAll("  ");
-        try writePlainPadded(w, total_deleted, deleted_width);
-        try w.writeAll("  ");
-        if (net_width > commaWidthI128(total_net)) try padSpaces(w, net_width - commaWidthI128(total_net));
-        try writeCommaI128(w, total_net);
-        try w.writeAll("  ");
-        try writePercentCell(w, total_deleted, total_added, churn_width);
-    }
-    try w.writeAll("  TOTAL");
-    try w.writeAll(color.reset);
-    try w.writeByte('\n');
+    const SortContext = struct {
+        rows: []const ExtRow,
+        descending: bool,
+
+        fn lessThan(ctx: @This(), a: ExtRow, b: ExtRow) bool {
+            // Single-type groups print as one row each, so they go first:
+            // mixed in with the others they read as members of the group above.
+            const a_single = familyMemberCount(ctx.rows, a.ext) == 1;
+            const b_single = familyMemberCount(ctx.rows, b.ext) == 1;
+            if (a_single != b_single) return a_single;
+            if (ctx.descending) {
+                if (a.total() != b.total()) return a.total() > b.total();
+                if (a.churnTotal() != b.churnTotal()) return a.churnTotal() > b.churnTotal();
+            } else {
+                const a_other = std.mem.eql(u8, a.ext, lang_plugins.other_family);
+                const b_other = std.mem.eql(u8, b.ext, lang_plugins.other_family);
+                if (a_other != b_other) return b_other;
+            }
+            return std.mem.lessThan(u8, a.ext, b.ext);
+        }
+    };
+    std.mem.sort(ExtRow, groups.items, SortContext{ .rows = rows, .descending = descending }, SortContext.lessThan);
+    return groups.items;
 }
 
 fn lessByComplexityDesc(_: void, a: FileCount, b: FileCount) bool {
@@ -2504,6 +2728,7 @@ pub fn main(init: std.process.Init) !void {
         render_opts,
         opts.show_complexity,
         opts.p99_complexity,
+        opts.type_groups,
         color,
     );
 
@@ -2692,4 +2917,48 @@ test "parseChurnNumstatRecord - sums per extension and skips binary entries" {
     try std.testing.expectEqual(@as(u64, 1), rows.items[0].deleted);
     try std.testing.expectEqual(@as(u64, 5), rows.items[1].added);
     try std.testing.expectEqual(@as(u64, 4), rows.items[1].deleted);
+}
+
+test "summary groups split .cfg by sibling .tla and keep churn on the largest row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_]FileCount{
+        .{ .path = "spec/Raft.tla", .ext = "tla", .test_count = 0, .comment_count = 0, .blank_count = 0, .code_count = 4 },
+        .{ .path = "spec/Raft.cfg", .ext = "cfg", .test_count = 0, .comment_count = 0, .blank_count = 0, .code_count = 2 },
+        .{ .path = "setup.cfg", .ext = "cfg", .test_count = 0, .comment_count = 0, .blank_count = 0, .code_count = 5 },
+        .{ .path = "a.brs", .ext = "brs", .test_count = 0, .comment_count = 0, .blank_count = 0, .code_count = 1 },
+        .{ .path = "a.ts", .ext = "ts", .test_count = 0, .comment_count = 0, .blank_count = 0, .code_count = 3 },
+    };
+    const churn = [_]ChurnRow{
+        .{ .ext = "cfg", .added = 10, .deleted = 1 },
+        .{ .ext = "lean", .added = 7, .deleted = 7 },
+    };
+    const fams = try fileFamilies(a, &files);
+    try std.testing.expectEqualStrings("formal", fams[1]);
+    try std.testing.expectEqualStrings("data", fams[2]);
+
+    const rows = try buildTypeRows(a, &files, fams, &churn, false);
+    try std.testing.expectEqual(@as(usize, 6), rows.len);
+    for (rows) |r| {
+        if (std.mem.eql(u8, r.ext, "cfg") and std.mem.eql(u8, r.family, "data")) {
+            try std.testing.expectEqual(@as(u64, 10), r.added);
+        } else if (std.mem.eql(u8, r.ext, "cfg")) {
+            try std.testing.expectEqual(@as(u64, 0), r.added);
+        } else if (std.mem.eql(u8, r.ext, "lean")) {
+            // Churn without current files still lands in the extension's group.
+            try std.testing.expectEqualStrings("formal", r.family);
+            try std.testing.expectEqual(@as(u64, 7), r.deleted);
+        }
+    }
+
+    const groups = try familyRows(a, &files, fams, rows, false, false);
+    // Single-type groups first, then the rest; "other" last within its block.
+    const names = [_][]const u8{ "data", "web", "other", "formal" };
+    try std.testing.expectEqual(names.len, groups.len);
+    for (names, groups) |name, g| try std.testing.expectEqualStrings(name, g.ext);
+    try std.testing.expectEqual(@as(u64, 6), groups[3].code);
+
+    const flat = try buildTypeRows(a, &files, null, &churn, false);
+    try std.testing.expectEqual(@as(usize, 5), flat.len);
 }

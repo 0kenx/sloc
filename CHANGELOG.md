@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Group the file-type summary by language or field (`web`, `python`, `rust`, `formal`, `data`, `docs`, …), with a subtotal row per group. A `.cfg` next to a `.tla` file is grouped as `formal`. Use `--no-type-groups` for the flat list.
+- Include Lean 4 (`.lean`) files by default. Count `--` and `/- … -/` comments (including `/--` and `/-!` docs) as comments, and scan `def`, `theorem`, `lemma`, `instance`, `abbrev`, `example`, and `fun` as functions for `--complexity`.
+
 ## 1.4.0 - 2026-12-17
 
 - Add file length reports: `--max-file-length` shows the longest file, `--files-over N` lists files over `N` counted lines, and `--[no-]length-tests` / `--[no-]length-comments` choose which lines count toward length.

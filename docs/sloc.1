@@ -26,6 +26,7 @@ sloc \- count source lines of code, comments, and tests
 [\fB--files-over\fR \fIN\fR]
 [\fB--no-length-tests\fR]
 [\fB--no-length-comments\fR]
+[\fB--no-type-groups\fR]
 [\fB-v\fR|\fB-V\fR]
 [\fB-h\fR]
 .SH DESCRIPTION
@@ -131,6 +132,13 @@ default is to include them unless \fB--no-comments\fR is set.
 .IP
 File length reports also honor \fB--blanks\fR and \fB--count-symbols\fR.
 Equal lengths are ordered by path.
+.TP
+.BR --type-groups ", " --no-type-groups
+Group the file-type summary by language or field (\fBweb\fR, \fBpython\fR,
+\fBrust\fR, \fBformal\fR, \fBdata\fR, \fBdocs\fR, ...), with a subtotal row
+for each group. A group with only one file type is shown as a single row.
+A \fB.cfg\fR file next to a \fB.tla\fR file counts as \fBformal\fR, and any
+other \fB.cfg\fR file as \fBdata\fR. The default is to group.
 .TP
 .BR -v ", " -V ", " --version
 Print the program version.

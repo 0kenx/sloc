@@ -270,6 +270,10 @@ const haskell_block_comments = [_]BlockComment{
 const lua_block_comments = [_]BlockComment{
     .{ .start = "--[[", .end = "]]" },
 };
+const lean_block_comments = [_]BlockComment{
+    // Also covers `/--` doc comments and `/-!` module docs.
+    .{ .start = "/-", .end = "-/" },
+};
 const ml_block_comments = [_]BlockComment{
     .{ .start = "(*", .end = "*)" },
 };
@@ -335,6 +339,12 @@ const python_complexity = Complexity{
     .branch_keywords = &.{ "if", "elif", "for", "while", "except", "case", "and", "or" },
     .branch_operators = &empty_strings,
     .fn_keywords = &.{ "def", "lambda" },
+};
+
+const lean_complexity = Complexity{
+    .branch_keywords = &.{ "if", "match", "for", "while", "unless" },
+    .branch_operators = &.{ "&&", "||" },
+    .fn_keywords = &.{ "def", "theorem", "lemma", "instance", "abbrev", "example", "fun" },
 };
 
 /// Used for extensions without a dedicated plugin (for example `--add` ones).
@@ -463,6 +473,13 @@ const tla_plugin = compile(.{
     .line_comment_prefixes = &tla_line_comment_prefixes,
     .block_comments = &ml_block_comments,
     .complexity = disabled_complexity,
+});
+
+const lean_plugin = compile(.{
+    .name = "lean",
+    .line_comment_prefixes = &dash_prefixes,
+    .block_comments = &lean_block_comments,
+    .complexity = lean_complexity,
 });
 
 const ml_plugin = compile(.{
@@ -623,6 +640,7 @@ pub fn resolve(ext: []const u8) ?*const Plugin {
     if (hasExt(&[_][]const u8{"sql"}, ext)) return &sql_plugin;
     if (hasExt(&[_][]const u8{"lua"}, ext)) return &lua_plugin;
     if (hasExt(&[_][]const u8{"tla"}, ext)) return &tla_plugin;
+    if (hasExt(&[_][]const u8{"lean"}, ext)) return &lean_plugin;
     if (hasExt(&[_][]const u8{"nix"}, ext)) return &nix_plugin;
     if (hasExt(&[_][]const u8{ "yml", "yaml" }, ext)) return &yaml_plugin;
     if (hasExt(&[_][]const u8{"tf"}, ext)) return &terraform_plugin;
@@ -652,6 +670,68 @@ pub fn resolve(ext: []const u8) ?*const Plugin {
     if (hasExt(&hash_only_exts, ext)) return &hash_only_plugin;
     if (hasExt(&dash_only_exts, ext)) return &dash_only_plugin;
     return null;
+}
+
+pub const Family = struct {
+    name: []const u8,
+    exts: []const []const u8,
+};
+
+/// Summary groups: the big languages by name, the rest by field. Kept apart
+/// from the plugins, which group by comment syntax rather than by ecosystem.
+pub const families = [_]Family{
+    .{ .name = "web", .exts = &.{
+        "js",         "jsx",      "mjs",   "cjs",  "ts",     "tsx",       "mts",  "cts",
+        "vue",        "svelte",   "astro", "css",  "scss",   "sass",      "less", "styl",
+        "stylus",     "htm",      "html",  "htmx", "xhtml",  "shtml",     "svg",  "hbs",
+        "handlebars", "mustache", "pug",   "jade", "coffee", "litcoffee", "iced", "liticed",
+        "ls",         "php",      "phtml", "php3", "php4",   "php5",      "phps",
+    } },
+    .{ .name = "python", .exts = &.{ "py", "pyi", "pyw", "pyx", "ipynb", "rpy", "rpym", "rpymc" } },
+    .{ .name = "rust", .exts = &.{"rs"} },
+    .{ .name = "go", .exts = &.{"go"} },
+    .{ .name = "zig", .exts = &.{"zig"} },
+    .{ .name = "c/c++", .exts = &.{ "c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx", "m", "mm" } },
+    .{ .name = "jvm", .exts = &.{ "java", "kt", "kts", "scala", "sc", "groovy", "gradle", "gvy", "gy", "gsh" } },
+    .{ .name = "dotnet", .exts = &.{ "cs", "csx", "fs", "fsi", "fsx", "fsscript", "vb" } },
+    .{ .name = "mobile", .exts = &.{ "swift", "dart" } },
+    .{ .name = "functional", .exts = &.{
+        "hs",   "lhs",     "fut", "ml",   "mli",  "mll", "mly", "clj",     "cljs",
+        "cljc", "hy",      "rkt", "rktd", "rktl", "erl", "hrl", "escript", "xrl",
+        "yrl",  "app.src", "ex",  "exs",  "elm",
+    } },
+    .{ .name = "formal", .exts = &.{ "tla", "lean", "agda", "lagda" } },
+    .{ .name = "contracts", .exts = &.{ "sol", "move", "mo" } },
+    .{ .name = "scripting", .exts = &.{ "sh", "bash", "zsh", "fish", "lua", "pl", "pm", "t", "rb", "cr", "nim", "nims" } },
+    .{ .name = "scientific", .exts = &.{ "r", "jl", "f", "for", "f90", "f95", "f03", "f08" } },
+    .{ .name = "hardware", .exts = &.{ "v", "vh", "sv", "svh", "vhd", "vhdl" } },
+    .{ .name = "systems", .exts = &.{ "asm", "s" } },
+    .{ .name = "build", .exts = &.{ "cmake", "mk", "bzl", "nix", "tf" } },
+    .{ .name = "data", .exts = &.{ "json", "yml", "yaml", "toml", "xml", "proto", "gql", "sql", "prql", "cfg", "ini", "csv" } },
+    .{ .name = "docs", .exts = &.{ "md", "tex", "pod", "rst", "adoc", "txt" } },
+};
+
+pub const other_family = "other";
+
+pub const SiblingFamily = struct {
+    ext: []const u8,
+    sibling_ext: []const u8,
+    family: []const u8,
+};
+
+/// Ambiguous extensions that join another family when a file with
+/// `sibling_ext` sits in the same directory: a `.cfg` beside a `.tla`
+/// module is a TLC model config, not generic configuration.
+pub const sibling_families = [_]SiblingFamily{
+    .{ .ext = "cfg", .sibling_ext = "tla", .family = "formal" },
+};
+
+/// Returns the summary group for an extension, or `other_family`.
+pub fn family(ext: []const u8) []const u8 {
+    for (families) |fam| {
+        if (hasExt(fam.exts, ext)) return fam.name;
+    }
+    return other_family;
 }
 
 pub fn isTestPath(path: []const u8, plugin: ?*const Plugin) bool {
@@ -1519,6 +1599,49 @@ test "countFile - TLA+ comments" {
     try std.testing.expectEqual(@as(u64, 3), counts.comment_count);
     try std.testing.expectEqual(@as(u64, 3), counts.code_count);
     try std.testing.expectEqual(@as(u64, 0), counts.test_count);
+}
+
+test "countFile - Lean comments and complexity" {
+    const src =
+        \\/-! Module docs
+        \\   continue here -/
+        \\import Mathlib -- trailing note
+        \\-- line comment
+        \\/-- Doc comment. -/
+        \\def fact : Nat → Nat
+        \\  | 0 => 1
+        \\  | n + 1 => if n > 2 && true then (n + 1) * fact n else 1
+        \\theorem fact_pos (n : Nat) : 0 < fact n := by
+        \\  induction n <;> simp [fact]
+    ;
+    const counts = countFile(src, false, resolve("lean"), .{ .count_complexity = true });
+    try std.testing.expectEqual(@as(u64, 4), counts.comment_count);
+    try std.testing.expectEqual(@as(u64, 6), counts.code_count);
+    try std.testing.expectEqual(@as(u64, 2), counts.functions);
+    try std.testing.expectEqual(@as(u64, 2), counts.decisions);
+
+    const lean = resolve("LEAN").?;
+    try std.testing.expect(std.mem.eql(u8, lean.name, "lean"));
+    try std.testing.expect(!isTestPath("spec/Raft.lean", lean));
+    try std.testing.expect(isTestPath("tests/lean/run/simp.lean", lean));
+}
+
+test "family - groups by language or field, case-insensitively" {
+    try std.testing.expectEqualStrings("web", family("TSX"));
+    try std.testing.expectEqualStrings("web", family("css"));
+    try std.testing.expectEqualStrings("python", family("ipynb"));
+    try std.testing.expectEqualStrings("formal", family("lean"));
+    try std.testing.expectEqualStrings("formal", family("tla"));
+    try std.testing.expectEqualStrings("docs", family("md"));
+    try std.testing.expectEqualStrings("functional", family("app.src"));
+    try std.testing.expectEqualStrings("other", family("brs"));
+    for (families, 0..) |a, i| {
+        for (a.exts) |ext| {
+            for (families[i + 1 ..]) |b| {
+                for (b.exts) |other| try std.testing.expect(!std.ascii.eqlIgnoreCase(ext, other));
+            }
+        }
+    }
 }
 
 test "isTestPath - zig exact test basenames" {
